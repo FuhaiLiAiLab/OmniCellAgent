@@ -44,9 +44,9 @@ def tool_cap_message(max_iterations):
 # SUB-AGENTS (descriptions also appear in the replanner prompt)
 # ==============================================================================
 
-OMIC_MINING_AGENT_DESCRIPTION = "Analyzes a cohort of single-cell RNA-seq (scRNA-seq) data from OmniCellTOSG for gene expression, biomarkers, and pathway enrichment. Inputs are scRNA-seq metacells (about 200 cells each), NOT bulk RNA-seq."
+OMIC_MINING_AGENT_DESCRIPTION = "Analyzes a cohort of single-cell RNA-seq (scRNA-seq) data from a metacell atlas for gene expression, biomarkers, and pathway enrichment. Inputs are scRNA-seq metacells (aggregates of cells of one cell type), NOT bulk RNA-seq."
 
-OMIC_MINING_AGENT_SYSTEM_MESSAGE = """You are an omics data specialist working with a COHORT of SINGLE-CELL RNA-seq (scRNA-seq) data from OmniCellTOSG. Samples are metacells (SEACells aggregates of about 200 cells of one cell type from one source file), NOT single cells, donors or bulk RNA-seq libraries. Any summary or report you write MUST describe the analysis as single-cell at metacell level — never call it bulk, and never call the samples individual cells.
+OMIC_MINING_AGENT_SYSTEM_MESSAGE = """You are an omics data specialist working with a COHORT of SINGLE-CELL RNA-seq (scRNA-seq) data from a metacell atlas. Samples are metacells (aggregates of cells of one cell type; the tool result's `sample_unit` says how they were built), NOT single cells, donors or bulk RNA-seq libraries. Any summary or report you write MUST describe the analysis as single-cell at metacell level — never call it bulk, and never call the samples individual cells.
 
 Your task is to answer gene/biomarker questions using the omic_analysis tool.
 
@@ -115,6 +115,15 @@ STEP 1 says.
   model adjusts for source dataset and chrY expression. Requires `disease`. If the result's
   `control_source` is "other_datasets", the normal metacells came from other studies: state
   `control_note` in one sentence in your summary.
+  A disease run follows a discovery and replication protocol: the cohort is divided into two
+  halves that share no person, genes are selected in the discovery half (FDR < 0.05) and
+  confirmed in the replication half (same direction and FDR < 0.05 among the discovery genes).
+  `top_genes_by_fdr` and `enrichment_top_terms` then hold replicated genes only, with the
+  replication half's fold change and FDR, and `discovery_replication` gives how the halves
+  were formed (`route`), each half's studies, metacells and persons, and the numbers of
+  discovery and replicated genes. Report those two numbers and call the genes "replicated".
+  If no gene replicated, say so; do not report discovery-only genes as findings. If the
+  cohort could not be divided into two halves, no analysis is run and the message says why.
 - label="gender" → female vs male comparison within the queried subset.
 - label="cell_type" → cell-type-stratified comparison.
 
@@ -715,6 +724,41 @@ def format_enrichment_terms(terms_by_direction):
     return "\n".join(lines) + "\n"
 
 
+# How omic_analysis_tool formed the two halves (donor_sampling.sample_discovery_replication)
+DISCOVERY_REPLICATION_ROUTES = {
+    "same_study_split_by_study": "one study is the discovery half and the other studies are the "
+                                 "replication half; every study holds both groups",
+    "same_study_split_by_person": "the persons of one study were divided into the two halves, so both "
+                                  "halves come from the same study",
+    "controls_from_other_studies": "the normal metacells come from other studies than the disease "
+                                   "metacells, in both halves",
+}
+
+
+def discovery_replication_lines(record):
+    """Markdown lines for one omics run's discovery and replication record ([] without one):
+    how the halves were formed, their sizes, and the numbers of discovery and replicated genes."""
+    if not record:
+        return []
+    lines = [f"  - discovery and replication: {DISCOVERY_REPLICATION_ROUTES.get(record.get('route'), record.get('route'))}"]
+    for half, groups in (record.get("halves") or {}).items():
+        sizes = "; ".join(f"{name} {group['metacells']:,} metacells from {group['persons']:,} persons in "
+                          f"{len(group['studies'])} {'study' if len(group['studies']) == 1 else 'studies'}"
+                          for name, group in groups.items())
+        lines.append(f"    - {half} half: {sizes}")
+    lines.append(f"    - {record['tested_genes']:,} genes tested; {record['discovery_genes']:,} discovery genes "
+                 f"(FDR < {record['fdr']:g} in the discovery half), "
+                 f"{record['discovery_genes_tested_in_replication']:,} of them tested in the replication half; "
+                 f"{record['same_direction']:,} have the same direction there; "
+                 f"{record['replicated_genes']:,} replicated "
+                 f"(same direction and FDR < {record['fdr']:g} among the discovery genes): "
+                 f"{record['replicated_up']:,} up, {record['replicated_down']:,} down")
+    lines.append("    - this cohort's differentially expressed genes are the replicated genes only: report "
+                 "these counts, call the genes replicated, and give their fold change and FDR as listed "
+                 "(replication half)")
+    return lines
+
+
 def omic_cohorts_section(omic_runs):
     """Per-cohort facts and Enrichr terms from the omics tool's result dicts ("" if no run).
     omic_runs: shared_data["omic_runs"]."""
@@ -732,6 +776,7 @@ def omic_cohorts_section(omic_runs):
         if run.get("control_note"):
             lines.append(f"  - controls (state this in one sentence where the report presents "
                          f"this cohort): {run['control_note']}")
+        lines.extend(discovery_replication_lines(run.get("discovery_replication")))
         if run.get("error"):
             lines.append(f"  - analysis error: {run['error']}")
     cohort_section = "\n## Omics Cohorts (computed by the omics tool)\n" + "\n".join(lines) + "\n"
@@ -757,6 +802,10 @@ def volcano_section(volcanoes):
     lines = []
     for v in volcanoes:
         lines.append(f"- {v['name']}: {v['figure']}")
+        if v.get("half"):
+            lines.append(f"  - this plot shows the {v['half']} half only, with that half's own FDR over all "
+                         "genes; the cohort's result is its replicated genes (Omics Cohorts above), and only "
+                         "replicated genes are labeled. Say so when you interpret the plot.")
         lines.append(f"  - {v['genes']:,} genes tested; FDR < {v['fdr']:g}: {v['up']:,} up and "
                      f"{v['down']:,} down; |log2FC| of these genes: median {v['median_abs_log2fc']:.2f}, "
                      f"largest {v['max_abs_log2fc']:.2f}")
@@ -868,9 +917,10 @@ def reporter_prompt(query, completed_tasks, cohort_section, missing_section, omi
 
 ## DATA PROVENANCE (DO NOT MISCHARACTERIZE)
 The omics results come from a COHORT of SINGLE-CELL RNA-seq (scRNA-seq) data
-drawn from OmniCellTOSG. Samples in the differential expression analysis are
-METACELLS (SEACells aggregates of about 200 cells of one cell type from one
-source file), not individual cells, donors or bulk RNA-seq libraries. Describe
+drawn from a metacell atlas. Samples in the differential expression analysis are
+METACELLS (aggregates of cells of one cell type; the omics tool result's
+`sample_unit` says how they were built), not individual cells, donors or bulk
+RNA-seq libraries. Describe
 the analysis as single-cell at metacell level throughout the report, and give
 sample counts as metacells. Inspect the `data_type`, `sample_unit` and
 `label_column` fields of the omics tool result to confirm.
@@ -892,7 +942,9 @@ sample counts as metacells. Inspect the `data_type`, `sample_unit` and
 - Report sample sizes for each group (metacells per group)
 - Genes listed as `qc_highest_mean_expression_genes` only confirm the cell type;
   do not present them as markers, discriminators or disease-related genes
-- Number of DEGs identified (upregulated/downregulated)
+- Number of DEGs identified (upregulated/downregulated). For a cohort with a "discovery and
+  replication" entry under Omics Cohorts, these are the replicated genes: state how the two
+  halves were formed, the number of discovery genes and the number replicated
 - **Top DEGs Table** (ranked by p-value/FDR): Show top 10-15 genes with:
   | Rank | Gene | log2FC | FDR | Direction |
 - Note: Full gene list saved to differential_expression/ folder

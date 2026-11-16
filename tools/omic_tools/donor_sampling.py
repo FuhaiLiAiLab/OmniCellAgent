@@ -153,6 +153,141 @@ def _pools_across_datasets(eligible, scope, disease_column):
     return cleaned, removed
 
 
+def _eligible_pools(metadata, conditions, field_alias, keep_unknown_donor, control_cell_type,
+                    disease_cell_label, need_dataset):
+    """The disease and control rows a query matches, before any dataset rule or sampling.
+
+    Return (pools, usable, eligible, resolved, disease_column): every matching row per group,
+    its usable-donor mask, the rows eligible under keep_unknown_donor, the conditions with
+    metadata column names, and the disease column. See sample_known_donor_cohort for
+    control_cell_type and disease_cell_label.
+    """
+    disease_column = field_alias.get("disease", "disease_BMG_name")
+    required = {"donor_id", disease_column, *POINTER_COLUMNS}
+    if need_dataset:
+        required.add("dataset_id")
+    missing = required - set(metadata.columns)
+    if missing:
+        raise ValueError(f"Known-donor sampling requires metadata columns: {', '.join(sorted(missing))}")
+
+    resolved = {field_alias.get(key, key): value for key, value in conditions.items()
+                if value is not None}
+    case_resolved, control_resolved = dict(resolved), dict(resolved)
+    if control_cell_type is not None:
+        control_resolved[field_alias.get("cell_type", "cell_type")] = control_cell_type
+    if disease_cell_label is not None:
+        # The source study's own label; the harmonized cell type is aliased to another column.
+        case_resolved["cell_type"] = disease_cell_label
+    scoped = _scope(metadata, case_resolved, disease_column)
+    control_scoped = (scoped if control_resolved == case_resolved
+                      else _scope(metadata, control_resolved, disease_column))
+
+    pools = {
+        "disease": scoped.loc[_disease_mask(scoped[disease_column], resolved.get(disease_column))],
+        "control": control_scoped.loc[_normal_mask(control_scoped[disease_column])],
+    }
+    usable = {name: _usable_donor_mask(pool["donor_id"]) for name, pool in pools.items()}
+    eligible = {name: pool if keep_unknown_donor else pool.loc[usable[name]]
+                for name, pool in pools.items()}
+    return pools, usable, eligible, resolved, disease_column
+
+
+def _persons(rows):
+    """One key per row naming its person: source, study and donor ID. Rows without a usable
+    donor ID share one key per source and study, because their donors cannot be told apart."""
+    donor_id = rows["donor_id"].where(_usable_donor_mask(rows["donor_id"]), "")
+    return donor_keys(rows.assign(donor_id=donor_id))
+
+
+def sample_discovery_replication(metadata, conditions, field_alias, sample_size=DEFAULT_SAMPLE_SIZE,
+                                 random_state=42, keep_unknown_donor=False, control_cell_type=None,
+                                 disease_cell_label=None, min_metacells=MIN_METACELLS_PER_GROUP,
+                                 borrow_controls=False):
+    """Select a disease/control cohort as a discovery half and a replication half.
+
+    The two halves share no person. discovery_replication.assign_same_study divides the
+    datasets that hold both groups, by study when two or more qualify and by person inside
+    the only one otherwise. If that gives no two halves and borrow_controls is set, both
+    groups come from every dataset (cleaned by _pools_across_datasets) and
+    discovery_replication.assign_across_studies divides them; disease and study effects are
+    then confounded in each half. Each group of each half is capped at sample_size
+    metacells, spread over donors as in sample_known_donor_cohort.
+
+    Return the selected metadata with an "analysis_half" column ("discovery" or
+    "replication") and a summary; summary["design"] records how the halves were formed and
+    summary["control_source"] is "shared_datasets" or "other_datasets". Raise ValueError
+    when no rule gives every group of both halves at least min_metacells metacells and
+    discovery_replication.MIN_PERSONS_PER_GROUP persons. See sample_known_donor_cohort for
+    the other arguments.
+    """
+    from discovery_replication import (HALVES, MIN_PERSONS_PER_GROUP, assign_across_studies,
+                                       assign_same_study)
+
+    if sample_size < 1:
+        raise ValueError("sample_size must be a positive integer")
+    if min_metacells < 1:
+        raise ValueError("min_metacells must be a positive integer")
+    pools, usable, eligible, resolved, disease_column = _eligible_pools(
+        metadata, conditions, field_alias, keep_unknown_donor, control_cell_type,
+        disease_cell_label, need_dataset=True)
+
+    def with_persons(groups):
+        return {name: rows.drop_duplicates(POINTER_COLUMNS).assign(_person=_persons(rows))
+                for name, rows in groups.items()}
+
+    groups = with_persons(eligible)
+    assignment, design = assign_same_study(groups["disease"], groups["control"], min_metacells)
+    control_source, borrowed = "shared_datasets", None
+    if assignment is None and borrow_controls:
+        cell_type_column = field_alias.get("cell_type", "cell_type")
+        scope = _scope(metadata, {column: value for column, value in resolved.items()
+                                  if column not in (cell_type_column, "cell_type")}, disease_column)
+        cleaned, removed = _pools_across_datasets(eligible, scope, disease_column)
+        groups = with_persons(cleaned)
+        borrowed = {"reason": design["reason"], "removed": removed}
+        assignment, design = assign_across_studies(groups["disease"], groups["control"], min_metacells)
+        control_source = "other_datasets"
+    if assignment is None:
+        raise ValueError(f"No discovery and replication halves: {design['reason']}")
+    print(f"[Donor sampling] discovery and replication halves: {design['route']}")
+
+    summary = {
+        "requested_per_group": sample_size,
+        "random_state": random_state,
+        "strategy": "maximize_donors_then_round_robin",
+        "donor_key_columns": donor_key_columns(metadata),
+        "keep_unknown_donor": bool(keep_unknown_donor),
+        "control_cell_type": control_cell_type,
+        "disease_cell_label": disease_cell_label,
+        "borrow_controls": bool(borrow_controls),
+        "control_source": control_source,
+        "across_datasets": borrowed,
+        "min_metacells_per_group": min_metacells,
+        "min_persons_per_group": MIN_PERSONS_PER_GROUP,
+        "design": design,
+        "halves": {half: {} for half in HALVES},
+    }
+    selected = []
+    for name in ("disease", "control"):
+        for half in HALVES:
+            rows = groups[name].loc[(assignment[name] == half).to_numpy()]
+            take = min(sample_size, len(rows))
+            chosen = rows.copy() if take == len(rows) else _sample_across_donors(rows, take, random_state)
+            summary["halves"][half][name] = {
+                "available": len(rows),
+                "selected": len(chosen),
+                "persons_available": int(rows["_person"].nunique()),
+                "persons_selected": int(chosen["_person"].nunique()),
+                "selected_per_dataset": {str(dataset): int(n) for dataset, n
+                                         in chosen["dataset_id"].astype(str).value_counts().items()},
+            }
+            print(f"[Donor sampling] {half} {name}: available={len(rows):,}; selected={len(chosen):,}; "
+                  f"persons selected={chosen['_person'].nunique():,}/{rows['_person'].nunique():,}; "
+                  f"datasets={chosen['dataset_id'].nunique():,}.")
+            selected.append(chosen.drop(columns="_person").assign(analysis_half=half))
+    return pd.concat(selected, ignore_index=True), summary
+
+
 def sample_known_donor_cohort(metadata, conditions, field_alias, sample_size=DEFAULT_SAMPLE_SIZE,
                               random_state=42, keep_unknown_donor=False,
                               control_cell_type=None, disease_cell_label=None,
@@ -197,34 +332,10 @@ def sample_known_donor_cohort(metadata, conditions, field_alias, sample_size=DEF
         raise ValueError("sample_size must be a positive integer")
     if min_metacells < 1:
         raise ValueError("min_metacells must be a positive integer")
-    disease_column = field_alias.get("disease", "disease_BMG_name")
     pointer_columns = POINTER_COLUMNS
-    required = {"donor_id", disease_column, *pointer_columns}
-    if shared_datasets_only:
-        required.add("dataset_id")
-    missing = required - set(metadata.columns)
-    if missing:
-        raise ValueError(f"Known-donor sampling requires metadata columns: {', '.join(sorted(missing))}")
-
-    resolved = {field_alias.get(key, key): value for key, value in conditions.items()
-                if value is not None}
-    case_resolved, control_resolved = dict(resolved), dict(resolved)
-    if control_cell_type is not None:
-        control_resolved[field_alias.get("cell_type", "cell_type")] = control_cell_type
-    if disease_cell_label is not None:
-        # The source study's own label; the harmonized cell type is aliased to another column.
-        case_resolved["cell_type"] = disease_cell_label
-    scoped = _scope(metadata, case_resolved, disease_column)
-    control_scoped = (scoped if control_resolved == case_resolved
-                      else _scope(metadata, control_resolved, disease_column))
-
-    pools = {
-        "disease": scoped.loc[_disease_mask(scoped[disease_column], resolved.get(disease_column))],
-        "control": control_scoped.loc[_normal_mask(control_scoped[disease_column])],
-    }
-    usable = {name: _usable_donor_mask(pool["donor_id"]) for name, pool in pools.items()}
-    eligible = {name: pool if keep_unknown_donor else pool.loc[usable[name]]
-                for name, pool in pools.items()}
+    pools, usable, eligible, resolved, disease_column = _eligible_pools(
+        metadata, conditions, field_alias, keep_unknown_donor, control_cell_type,
+        disease_cell_label, need_dataset=shared_datasets_only)
 
     shared = control_source = borrowed = None
     if shared_datasets_only:

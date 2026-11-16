@@ -69,7 +69,9 @@ from tools.gretriever_tools.gretriever_client import gretriever_tool
 # Add omic_tools to path for proper imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tools', 'omic_tools'))
 from omic_fetch_analysis_workflow import omic_fetch_analysis_workflow as _omic_workflow
-from tools.omic_tools.cell_type_lookup import available_cell_types, format_cell_types, read_lookup_metadata
+import oca_metacell_loader
+from tools.omic_tools.cell_type_lookup import (LOOKUP_COLUMNS, available_cell_types, format_cell_types,
+                                               read_lookup_metadata)
 # The AD case study's sex-stratified models and figure, and the volcano plots' facts for the reporter
 from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
@@ -218,11 +220,19 @@ def omic_analysis_tool(
     Run a single-cell RNA-seq (scRNA-seq) cohort analysis: gene expression
     profiling, differential expression, and KEGG pathway enrichment.
 
-    DATA TYPE: This tool operates on a COHORT of scRNA-seq data drawn from
-    OmniCellTOSG. Samples are metacells (SEACells aggregates of about 200 cells
-    of one cell type from one source file), NOT single cells, donors or bulk
-    RNA-seq libraries. Reports based on this tool's output MUST describe the
-    analysis as single-cell at metacell level, not bulk.
+    DATA TYPE: This tool operates on a COHORT of scRNA-seq data drawn from a
+    metacell atlas (the OCA metacell release when configs/paths.yaml sets
+    external.oca_release_root, otherwise OmniCellTOSG). Samples are metacells
+    (aggregates of cells of one cell type; the result's `sample_unit` says how
+    they were built), NOT single cells, donors or bulk RNA-seq libraries.
+    Reports based on this tool's output MUST describe the analysis as
+    single-cell at metacell level, not bulk.
+
+    PROTOCOL (label="disease"): discovery and replication. The cohort is divided
+    into two halves that share no person; genes are selected in the discovery
+    half and confirmed in the replication half. Only replicated genes are
+    returned as differentially expressed. A cohort that cannot be divided into
+    two halves returns no analysis.
 
     Args:
         disease: Disease name to analyze. Examples: "lung adenocarcinoma",
@@ -260,7 +270,12 @@ def omic_analysis_tool(
         plot paths, and provenance fields:
             - `data_type`: always "single-cell RNA-seq (scRNA-seq) cohort"
             - `sample_unit`: what `num_samples` counts (metacells)
-            - `top_genes_by_fdr`: the differentially expressed genes with lowest FDR
+            - `top_genes_by_fdr`: the differentially expressed genes with lowest FDR;
+              for label="disease" the replicated genes, with the replication
+              half's fold change and its FDR among the discovery genes
+            - `discovery_replication`: for label="disease", how the two halves
+              were formed (`route`), each half's studies, metacells and persons
+              per group, and the numbers of tested, discovery and replicated genes
             - `enrichment_top_terms`: significant Enrichr terms (adjusted p < 0.05)
               of the up- and down-regulated lists, per library; an empty list
               means no term of that library was significant
@@ -387,8 +402,13 @@ def cohort_folder_name(cell_type: str, label: str = "disease") -> str:
 def _cell_type_lookup(disease: Optional[str], organ: Optional[str]) -> Dict[str, Any]:
     """available_cell_types for a disease and organ, counted the way omic_analysis_tool selects
     each cell type (keep_unknown_donor set from CASE_STUDY_COHORTS)."""
-    metadata = read_lookup_metadata(os.path.join(
-        get_path("external.omnicell_data_root", absolute=True), "cell_metadata_with_mappings.parquet"))
+    # The configured metacell source: the OCA release when set, otherwise OmniCellTOSG
+    release = oca_metacell_loader.release_root()
+    if release:
+        metadata = oca_metacell_loader.read_metadata(release, columns=LOOKUP_COLUMNS)
+    else:
+        metadata = read_lookup_metadata(os.path.join(
+            get_path("external.omnicell_data_root", absolute=True), "cell_metadata_with_mappings.parquet"))
     return available_cell_types(metadata, disease, organ,
                                 keep_unknown_donor=case_study_keep_unknown_cell_types(disease))
 
@@ -1536,7 +1556,9 @@ CASE_STUDY_COHORTS = {
         "cell_types": ["microglial cell", "astrocyte", "glutamatergic neuron"],
     },
     # v3: no dataset holds LUAD and normal metacells labelled "fibroblast"; "fibroblast of
-    # lung" (44 vs 33) does.
+    # lung" (44 vs 33) does. OCA release: no study gives a discovery and a replication half
+    # with both groups for any of the three cell types, so borrow_controls lets the sampler
+    # take the normal metacells from other studies (sample_discovery_replication).
     "lung adenocarcinoma": {
         "organ": "lung",
         "cell_types": [
@@ -1545,6 +1567,7 @@ CASE_STUDY_COHORTS = {
             "fibroblast of lung",
             "macrophage",
         ],
+        "borrow_controls": True,
     },
     # The PDAC disease metacells come from GSE202051, which recorded no donor IDs before v3
     # (v3: U1-U18). The fibroblast label covers the handoff's CAF cohort; normal pancreas calls its
@@ -1607,7 +1630,10 @@ def _same_disease(name: Optional[str], other: str) -> bool:
 
 def ad_sex_stage_ready(session_dir: str, omic_runs: List[Dict[str, Any]]) -> bool:
     """True when each cohort of the AD sex stage had a successful disease-vs-normal run in this session
-    and its folder holds the files the sex model reads."""
+    and its folder holds the files the sex model reads. Never for a discovery and replication run:
+    its cohort folder holds the replication half only, and the sex stage has no such protocol."""
+    if any(run.get("discovery_replication") for run in omic_runs):
+        return False
     done = {(run.get("cell_type") or "").lower() for run in omic_runs
             if run.get("de_success") and run.get("label") == "disease"
             and _same_disease(run.get("disease"), ad_sex_stage.DISEASE)}
@@ -1670,12 +1696,16 @@ def read_volcano_facts(session_dir: str, omic_runs: List[Dict[str, Any]]) -> Lis
         # drawn only from the disease's curated gene list when it has one
         label_list = VOLCANO_LABEL_GENES.get(disease_key(pd.Series([run.get("disease")])).iloc[0])
         label_rule = "the most significant per direction, at most 20"
+        if run.get("discovery_replication"):
+            label_rule += ", among replicated genes"
         if label_list is not None:
             databases = sorted({db for dbs in pd.read_csv(label_list, sep="\t")["databases"].dropna()
                                 for db in dbs.split(";")})
             label_rule += f", among genes with {run.get('disease')} evidence in {', '.join(databases)}"
         facts.append({
             "name": run["cell_type"],
+            # omic_analysis_discovery_replication draws the figures from the replication half
+            "half": "replication" if run.get("discovery_replication") else None,
             "figure": os.path.relpath(figure, session_dir),
             "genes": len(de),
             "fdr": VOLCANO_FDR,
@@ -2176,6 +2206,7 @@ class LangGraphOmniCellAgent:
                     "label": out.get("actual_label"),
                     "contrast": out.get("contrast"),
                     "control_note": out.get("control_note"),
+                    "discovery_replication": out.get("discovery_replication"),
                     "num_samples": out.get("num_samples"),
                     "de_success": out.get("de_success"),
                     "error": None if out.get("success", True) else out.get("message"),

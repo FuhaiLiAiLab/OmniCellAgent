@@ -51,6 +51,11 @@ external:
   # Example: "/home/username/Projects/OmniCellTOSG/OmniCellTOSG_Dataset"
   omnicell_data_root: "/path/to/OmniCellTOSG_Dataset"
 
+  # Optional: OCA MC2 metacell release (OCA_METACELL_METADATA.csv.gz and groups/). While this
+  # key is set, the omic tool reads its metacells instead of omnicell_data_root; remove the
+  # key to read OmniCellTOSG.
+  # oca_release_root: "/path/to/metacells"
+
   # BioMedGraphica directory - update this path for your system
   # Example: "/home/username/Projects/OmniCellTOSG/OmniCellTOSG_Dataset/BioMedGraphica-Conn"
   biomedgraphica_dir: "/path/to/BioMedGraphica-Conn"

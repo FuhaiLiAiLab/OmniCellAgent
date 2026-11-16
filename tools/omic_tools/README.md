@@ -2,6 +2,45 @@
 
 This directory contains tools for analyzing single-cell omics data using the OmniCellTOSG dataset.
 
+## Discovery and replication (the disease-vs-normal protocol)
+
+Added 2026-11-16. A disease-vs-normal run (`label="disease"`) no longer reports the genes of one pooled comparison. It divides the cohort into two halves that share no person, runs limma in each, and reports only the genes the second half confirms. `discovery_replication=False` restores the single comparison.
+
+**How the halves are formed** (`donor_sampling.sample_discovery_replication`, rules in `discovery_replication.py`). The first rule that works is used:
+
+1. **Split by study.** A study is usable with at least 10 metacells and 2 persons in each group. With two or more usable studies, the one with the most persons in its smaller group is the discovery half; the other usable studies are the replication half.
+2. **Split by person.** With one usable study, its persons are divided between the halves, balanced by metacells. This needs at least 4 persons per group.
+3. **Controls from other studies** (only with `borrow_controls`, which the agent sets for the LUAD and PDAC case-study cohorts). Disease studies are split by study, or by person when there is one; control studies are balanced over the halves. Disease and study effects are confounded in each half.
+
+Every group of each half needs at least 10 metacells and 2 persons, and is capped at `sample_size` metacells. A cohort that no rule can divide returns no analysis, with the reason in the message.
+
+**Which genes are replicated** (`discovery_replication.replicate`):
+
+- **Discovery genes:** FDR < 0.05 in the discovery half, over all tested genes.
+- **Replicated genes:** discovery genes with the same direction in the replication half and FDR < 0.05 there, computed over the discovery genes only. The direction is the sign of limma's t statistic.
+
+**Files** (in the cohort's session folder):
+
+- `differential_expression/discovery_replication_genes.csv`: one row per discovery gene with both halves' statistics.
+- `differential_expression/discovery_replication_summary.json`: the gene counts.
+- `differential_expression/significant_*.csv`: replicated genes only, with the replication half's fold change and p-value and the FDR over the discovery genes.
+- `discovery/` and `replication/differential_expression/`: each half's own tables, FDR over all genes.
+- `casestudy_R/` and the input matrices in the session folder: the replication half. The volcano and the other figures show that half; only replicated genes are labeled.
+- `donor_sampling.json`: `design` records the rule used and each half's studies, metacells and persons.
+
+Enrichment runs on the replicated up and down lists. The result dict's `discovery_replication` field carries the design and the counts to the agent.
+
+**Not covered:** the AD sex-stratified stage does not start after discovery and replication runs. The reported fold change is a ratio of group means and can point the other way than limma's direction for a few replicated genes; `replicated_fold_change_sign_differs` counts them.
+
+## Metacell source: the OCA MC2 release
+
+Added 2026-11-16. When `configs/paths.yaml` sets `external.oca_release_root`, the tool reads its metacells from that release instead of OmniCellTOSG (`oca_metacell_loader.py`). Remove the key to read OmniCellTOSG.
+
+- **Cell-type names:** the release names many cell-type IDs by a composite of source labels. The loader renames each `CMT_id` to its OmniCellTOSG name, so queries, the case-study cohorts and the lineage table keep one vocabulary. The release's own name stays in `CMT_name_release`.
+- **Genes:** matched by gene symbol. A gene is kept when it is an approved protein-coding symbol in every selected file; a gene one study lacks is dropped, not stored as 0.
+- **Extra files:** `selected_metacells.tsv` and `gene_axis.json`.
+- **Limits:** `label="disease"` only; no closest-name suggestions; the release's `possible_duplicate_of` column is not used.
+
 ## Exact query value lists
 
 Each session receives `available_diseases.txt` and `available_cell_types.txt`.

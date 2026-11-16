@@ -24,10 +24,13 @@ When no exact match is found, provides suggestions using:
 Based on the working CellTOSGDataLoader example pattern.
 """
 
-from omic_analysis_components import omic_analysis, EnrichrError, summarize_enrichment
+from omic_analysis_components import (omic_analysis, omic_analysis_discovery_replication, EnrichrError,
+                                      summarize_enrichment)
 from cohort_diagnostics import compute_cohort_diagnostics, format_diagnostics_text
-from celltosg_runtime_adapter import writable_celltosg_root
-from donor_sampling import DEFAULT_SAMPLE_SIZE, disease_key, sample_known_donor_cohort
+from celltosg_runtime_adapter import HGNC_PROTEIN_CODING_REFERENCE, writable_celltosg_root
+from donor_sampling import (DEFAULT_SAMPLE_SIZE, disease_key, sample_discovery_replication,
+                            sample_known_donor_cohort)
+import oca_metacell_loader as oca
 from query_value_lists import save_query_value_lists
 from subprocess_r import run_r_script
 from de_results_io import read_de_results
@@ -53,6 +56,28 @@ from utils.path_config import get_path
 omnicell_root = get_path('external.omnicell_root', absolute=True)
 sys.path.insert(0, omnicell_root)
 from CellTOSG_Loader import CellTOSGDataLoader, CellTOSGSubsetBuilder
+
+
+def read_cohort_metadata(columns=None):
+    """The metacell metadata of the configured source: the OCA metacell release when
+    paths.yaml sets external.oca_release_root, otherwise OmniCellTOSG."""
+    release = oca.release_root()
+    if release:
+        return oca.read_metadata(release, columns=columns)
+    return pd.read_parquet(os.path.join(get_path('external.omnicell_data_root', absolute=True),
+                                        "cell_metadata_with_mappings.parquet"), columns=columns)
+
+
+class _OcaDataset:
+    """The attributes omic_fetch_with_new_loader reads from a CellTOSGDataLoader, for a
+    cohort read from the OCA metacell release."""
+    LABEL_ZERO_LABELS_BY_LABEL_COLUMN = CellTOSGDataLoader.LABEL_ZERO_LABELS_BY_LABEL_COLUMN
+    query = CellTOSGSubsetBuilder  # FIELD_ALIAS only; the release has no soft matching
+
+    def __init__(self, data, metadata):
+        self.data, self.metadata = data, metadata
+        self.labels = metadata  # as the loader's "inference" mode: labels are encoded by the caller
+
 
 # Global cache for query builder
 _query_builder = None
@@ -367,9 +392,17 @@ def keep_genes_detected_in_each_group(X, groups):
 def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "disease",
                                suspension_type: str = None, sample_size: int = DEFAULT_SAMPLE_SIZE,
                                keep_unknown_donor: bool = False, shared_datasets_only: bool = True,
-                               borrow_controls: bool = False, sampling_record: dict = None):
+                               borrow_controls: bool = False, sampling_record: dict = None,
+                               discovery_replication: bool = False):
     """
     Fetch single-cell RNA-seq data using the new CellTOSGDataLoader with soft matching.
+
+    With paths.yaml external.oca_release_root set, the cohort is read from the OCA metacell
+    release instead (oca_metacell_loader; label "disease" only, no soft matching).
+
+    discovery_replication (label "disease" only) selects the cohort as a discovery half and
+    a replication half (donor_sampling.sample_discovery_replication, which replaces
+    shared_datasets_only); the returned metadata then has an "analysis_half" column.
 
     The expression matrix returned is per-cell (scRNA-seq cohort). Y is a binary/
     categorical group assignment derived from `label`.
@@ -457,10 +490,10 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
         # protocol, for both the "disease" and "normal" arms).
         conditions["suspension_type"] = suspension_type
 
+    oca_root = oca.release_root()
     if not conditions:
         save_query_value_lists(
-            pd.read_parquet(os.path.join(data_root, "cell_metadata_with_mappings.parquet"),
-                            columns=["disease_BMG_name", "CMT_name"]),
+            read_cohort_metadata(columns=["disease_BMG_name", "CMT_name"]),
             output_dir, disease=disease_name, cell_type=cell_type,
         )
         print("[Omic Fetch] No valid query conditions provided")
@@ -483,7 +516,7 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
     label_column = task
 
     try:
-        all_metadata = pd.read_parquet(os.path.join(data_root, "cell_metadata_with_mappings.parquet"))
+        all_metadata = read_cohort_metadata()
         save_query_value_lists(
             all_metadata, output_dir, disease=disease_name, cell_type=cell_type,
         )
@@ -491,18 +524,17 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
         loader_conditions = conditions
         loader_sample_size = sample_size
         if task == "disease":
-            sampled_metadata, sampling_summary = sample_known_donor_cohort(
-                all_metadata,
-                conditions,
-                CellTOSGSubsetBuilder.FIELD_ALIAS,
-                sample_size=sample_size,
-                random_state=42,
-                keep_unknown_donor=keep_unknown_donor,
-                control_cell_type=control_cell_type,
-                disease_cell_label=disease_cell_label,
-                shared_datasets_only=shared_datasets_only,
-                borrow_controls=borrow_controls,
-            )
+            sampling_options = dict(
+                sample_size=sample_size, random_state=42, keep_unknown_donor=keep_unknown_donor,
+                control_cell_type=control_cell_type, disease_cell_label=disease_cell_label,
+                borrow_controls=borrow_controls)
+            if discovery_replication:
+                sampled_metadata, sampling_summary = sample_discovery_replication(
+                    all_metadata, conditions, CellTOSGSubsetBuilder.FIELD_ALIAS, **sampling_options)
+            else:
+                sampled_metadata, sampling_summary = sample_known_donor_cohort(
+                    all_metadata, conditions, CellTOSGSubsetBuilder.FIELD_ALIAS,
+                    shared_datasets_only=shared_datasets_only, **sampling_options)
             os.makedirs(output_dir, exist_ok=True)
             with open(os.path.join(output_dir, "donor_sampling.json"), "w", encoding="utf-8") as handle:
                 json.dump(sampling_summary, handle, indent=2)
@@ -513,31 +545,45 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
         del all_metadata
 
         print(f"[Omic Fetch] Creating CellTOSGDataLoader...")
-        print(f"  root: {data_root}")
+        print(f"  root: {oca_root or data_root}")
         print(f"  conditions: {conditions}")
         print(f"  task: {task}")
         print(f"  label_column: {label_column}")
         print("  stratified_balancing: False")
         sys.stdout.flush()
-        
-        with writable_celltosg_root(data_root, metadata=sampled_metadata) as loader_root:
-            dataset = CellTOSGDataLoader(
-                root=loader_root,
-                conditions=loader_conditions,
-                task=task,
-                label_column=label_column,
-                sample_ratio=None,
-                sample_size=loader_sample_size,
-                shuffle=False,
-                stratified_balancing=False,
-                extract_mode="inference",
-                random_state=42,
-                train_text=False,
-                train_bio=False,
-                correction_method=None,
-                output_dir=output_dir
-            )
-        
+
+        if oca_root:
+            if sampled_metadata is None:
+                raise ValueError("The OCA metacell release is read for label='disease' only")
+            sampled_metadata = sampled_metadata.reset_index(drop=True)
+            counts, gene_axis = oca.load_expression(
+                oca_root, sampled_metadata,
+                oca.approved_protein_coding_symbols(HGNC_PROTEIN_CODING_REFERENCE))
+            sampled_metadata.to_csv(os.path.join(output_dir, "selected_metacells.tsv"), sep="\t", index=False)
+            with open(os.path.join(output_dir, "gene_axis.json"), "w", encoding="utf-8") as handle:
+                json.dump(gene_axis, handle, indent=2)
+            print(f"[Omic Fetch] OCA release: {gene_axis['files_read']:,} files; "
+                  f"genes per dataset: {gene_axis['genes_per_dataset']}")
+            dataset = _OcaDataset(counts, sampled_metadata)
+        else:
+            with writable_celltosg_root(data_root, metadata=sampled_metadata) as loader_root:
+                dataset = CellTOSGDataLoader(
+                    root=loader_root,
+                    conditions=loader_conditions,
+                    task=task,
+                    label_column=label_column,
+                    sample_ratio=None,
+                    sample_size=loader_sample_size,
+                    shuffle=False,
+                    stratified_balancing=False,
+                    extract_mode="inference",
+                    random_state=42,
+                    train_text=False,
+                    train_bio=False,
+                    correction_method=None,
+                    output_dir=output_dir
+                )
+
         X = dataset.data
         Y = dataset.labels
         metadata = dataset.metadata
@@ -672,8 +718,9 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
         #     compress_expression_matrix(expression_matrix_path)
 
         if sampling_summary is not None:
+            # Not for the OCA release: it never stores an unmeasured gene (load_expression)
             if (sampling_summary.get("control_source") == "other_datasets" and actual_label == "disease"
-                    and Y is not None and len(Y) == X.shape[0]):
+                    and Y is not None and len(Y) == X.shape[0] and not oca_root):
                 genes_before = X.shape[1]
                 X = keep_genes_detected_in_each_group(X, Y)
                 sampling_summary["gene_filter"] = {
@@ -689,7 +736,8 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
 
     except ValueError as e:
         print(f"\n[Omic Fetch] No match: {str(e)}")
-        return None, None, None, {}, False, label, None, None
+        # The reason travels in the fallback-message slot, so the caller can report it
+        return None, None, None, {}, False, label, str(e), None
 
     except Exception as e:
         print(f"\n[Omic Fetch] Unexpected issue: {str(e)}")
@@ -745,7 +793,7 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
                                  enable_differential_expression=True, enable_plotting=True,
                                  label="disease", suspension_type=None, sample_size=DEFAULT_SAMPLE_SIZE,
                                  keep_unknown_donor=False, shared_datasets_only=True,
-                                 borrow_controls=False,
+                                 borrow_controls=False, discovery_replication=True,
                                  r_timeout=3600, enrichment_timeout=60, enrichment_databases=None):
     """
     Perform the complete single-cell omic analysis workflow.
@@ -794,6 +842,13 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
             dataset, the DE model has no dataset term (it would be the disease
             contrast itself), only genes detected in each group are tested, and
             the result's `control_source` is "other_datasets" with a `control_note`.
+        discovery_replication: Default True (label="disease" only). The cohort is
+            divided into a discovery half and a replication half that share no person
+            (donor_sampling.sample_discovery_replication), limma runs in each half, and
+            the result is the genes the replication half confirms
+            (discovery_replication.replicate): the significant-gene files, the top
+            genes and the enrichment hold replicated genes only. A cohort that cannot
+            be divided returns no result. False analyses the cohort as one group pair.
     """
     times = {}
     times['start'] = time.time()
@@ -830,14 +885,7 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
         fetch_dict["disease cell label"] = disease_cell_label
 
     if not fetch_dict:
-        save_query_value_lists(
-            pd.read_parquet(
-                os.path.join(get_path('external.omnicell_data_root', absolute=True),
-                             "cell_metadata_with_mappings.parquet"),
-                columns=["disease_BMG_name", "CMT_name"],
-            ),
-            session_dir,
-        )
+        save_query_value_lists(read_cohort_metadata(columns=["disease_BMG_name", "CMT_name"]), session_dir)
         print("[Input] No input provided.")
         return {
             "success": False,
@@ -860,6 +908,9 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
     
     sampling_record = {}
     fetch_options = {"borrow_controls": True, "sampling_record": sampling_record} if borrow_controls else {}
+    discovery_replication = bool(discovery_replication) and (label or "disease").lower() == "disease"
+    if discovery_replication:
+        fetch_options |= {"discovery_replication": True, "sampling_record": sampling_record}
     (X, Y, metadata, similar_terms, retrieval_success,
      actual_label, label_fallback_message, label_mapping) = omic_fetch_with_new_loader(
         fetch_dict, session_dir, label=label, suspension_type=suspension_type,
@@ -872,6 +923,10 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
         control_note = ("No study holds enough metacells of both groups, so the normal metacells come from "
                         "other studies than the disease metacells: disease and study effects cannot be "
                         "separated, and the differentially expressed genes are exploratory.")
+    # Discovery and replication: which half each metacell belongs to (None without the protocol)
+    halves = (metadata["analysis_half"].to_numpy()
+              if metadata is not None and "analysis_half" in getattr(metadata, "columns", ()) else None)
+    discovery_replication_record = None
     # The temporary loader root filters the BMG mapping to HGNC-approved
     # protein-coding symbols before extraction, including the saved raw matrix.
     # Capture them now: np.nan_to_num() downstream returns a bare ndarray and
@@ -907,7 +962,8 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
             conditions_for_matching["tissue_general"] = fetch_dict["organ"]
         
         suggestions_message = ""
-        if conditions_for_matching:
+        # The suggestion engine searches OmniCellTOSG's vocabulary, not the OCA release's
+        if conditions_for_matching and not oca.release_root():
             try:
                 suggestions_message = get_suggestions(conditions_for_matching, n_matches=5)
                 print(suggestions_message)
@@ -916,7 +972,8 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
         
         return {
             "success": False,
-            "message": "No samples matched the specified conditions.",
+            "message": ("No samples matched the specified conditions."
+                        + (f" {label_fallback_message}" if label_fallback_message else "")),
             "data_type": "single-cell RNA-seq (scRNA-seq) cohort",
             "label_column": label,
             "requested_label": label,
@@ -1076,9 +1133,7 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
                     diagnostics_text = ""
 
                 try:
-                    data_and_analysis_dict = omic_analysis(
-                        comparison_name,
-                        data_dict,
+                    analysis_options = dict(
                         enable_plotting=enable_plotting,
                         session_dir=session_dir,
                         gene_names=gene_names,
@@ -1090,6 +1145,26 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
                         enrichment_timeout=enrichment_timeout,
                         enrichment_databases=enrichment_databases,
                     )
+                    if halves is not None:
+                        # One data_dict per half, built like the whole-cohort one above
+                        half_data = {}
+                        for half in ("discovery", "replication"):
+                            ref_rows = (Y == contrast["ref_class"]) & (halves == half)
+                            alt_rows = (Y == contrast["alt_class"]) & (halves == half)
+                            half_data[half] = {"normal_omic_feature": X[ref_rows],
+                                               "disease_omic_feature": X[alt_rows],
+                                               "adjust_chrY": data_dict["adjust_chrY"]}
+                            if "normal_dataset_id" in data_dict:
+                                half_data[half]["normal_dataset_id"] = dataset_ids[ref_rows]
+                                half_data[half]["disease_dataset_id"] = dataset_ids[alt_rows]
+                        data_and_analysis_dict = omic_analysis_discovery_replication(
+                            comparison_name, half_data, **analysis_options)
+                        discovery_replication_record = {
+                            **{key: sampling_record.get("design", {}).get(key)
+                               for key in ("route", "disease_split", "control_split", "halves")},
+                            **data_and_analysis_dict["discovery_replication"]}
+                    else:
+                        data_and_analysis_dict = omic_analysis(comparison_name, data_dict, **analysis_options)
                     analysis_success = True
                     de_success = True
                     enrichment_success = data_and_analysis_dict["enrichment_success"]
@@ -1120,6 +1195,17 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
                                 "p_value": float(row['p_value']) if 'p_value' in row else None,
                                 "effect_size": float(row['effect_size']) if 'effect_size' in row else None,
                             })
+                        if halves is not None and top_genes_by_fdr:
+                            # Replicated genes: the statistics above are the replication half's. Add the
+                            # tested direction (limma's, which the mean-ratio fold change can contradict)
+                            # and the discovery half's statistics.
+                            both = pd.read_csv(os.path.join(os.path.dirname(gene_file),
+                                                            "discovery_replication_genes.csv")).set_index("Gene")
+                            for gene in top_genes_by_fdr:
+                                row = both.loc[gene["gene_name"]]
+                                gene["direction"] = str(row["direction"])
+                                gene["discovery_log2_fold_change"] = float(row["discovery_log2_fold_change"])
+                                gene["discovery_FDR"] = float(row["discovery_FDR"])
                         print(f"[DE] Top {len(top_genes_by_fdr)} genes by FDR: {[g['gene_name'] for g in top_genes_by_fdr[:5]]}...")
 
                     # Significant Enrichr terms of the up and down lists, so the agents report the
@@ -1268,8 +1354,16 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
     # print(f"[Cleanup] Started background compression thread (not blocking workflow)")
     
     gc.collect()
+    # The two sources build metacells differently; the result names the one that was read
+    if oca.release_root():
+        unit_size = "MC2 metacells of the OCA release"
+        sample_unit = ("metacell (MC2 aggregate of cells from one donor/sample group of the OCA "
+                       "release; cell type is the majority published label of its cells)")
+    else:
+        unit_size = "about 200 cells each"
+        sample_unit = "metacell (SEACells aggregate of about 200 cells of one cell type from one source file)"
     success_message = (f"Successfully retrieved {metadata.shape[0] if metadata is not None else 0} "
-                       f"metacells (scRNA-seq; about 200 cells each)")
+                       f"metacells (scRNA-seq; {unit_size})")
     if label_fallback_message:
         success_message = f"{success_message}. NOTE: {label_fallback_message}"
     return {
@@ -1277,7 +1371,10 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
         "session_dir": session_dir,
         "data_type": "single-cell RNA-seq (scRNA-seq) cohort",
         # num_samples counts these units
-        "sample_unit": "metacell (SEACells aggregate of about 200 cells of one cell type from one source file)",
+        "sample_unit": sample_unit,
+        # How the halves were formed and how many genes were discovered and replicated; with
+        # it, top_genes_by_fdr and enrichment_top_terms cover replicated genes only
+        "discovery_replication": discovery_replication_record,
         "label_column": actual_label,
         "requested_label": label,
         "actual_label": actual_label,
