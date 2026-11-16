@@ -112,31 +112,24 @@ def main():
     agent_class_doc = (LangGraphOmniCellAgent.__doc__ or "").strip()
     agent_init_doc = (LangGraphOmniCellAgent.__init__.__doc__ or "").strip()
 
-    # B) Orchestrator prompts (extracted from method source via inspect)
-    def _extract_prompts_from_method(cls, method_name):
-        """Extract SystemMessage content and large prompt strings from method source."""
-        meth = getattr(cls, method_name, None)
-        if not meth:
-            return []
-        src = inspect.getsource(meth)
-        prompts = []
-        # 1) SystemMessage(content="""...""")
-        for m in re.finditer(
-            r'SystemMessage\(content="""(.*?)"""\)', src, re.DOTALL
-        ):
-            prompts.append((f"{method_name} → SystemMessage", textwrap.dedent(m.group(1)).strip()))
-        # 2) _prompt = f"""..."""  or  _prompt = """..."""
-        for m in re.finditer(
-            r'(\w+_prompt)\s*=\s*f?"""(.*?)"""', src, re.DOTALL
-        ):
-            prompts.append((f"{method_name} → {m.group(1)}", textwrap.dedent(m.group(2)).strip()))
-        return prompts
+    # B) Orchestrator prompts, from agent/prompt.py: system messages are constants, and a prompt
+    # is a function returning one f-string, shown unrendered (with its placeholders)
+    import agent.prompt as prompt_mod
 
-    orchestrator_prompts = []
-    for mname in ['_planning_node', '_replanning_node', '_reporting_node']:
-        orchestrator_prompts.extend(_extract_prompts_from_method(LangGraphOmniCellAgent, mname))
+    def _template(fn):
+        """The f-string a prompt function returns, as written ("\\x20" marks a trailing space)."""
+        body = re.search(r'return f"""(.*?)"""', inspect.getsource(fn), re.DOTALL).group(1)
+        return textwrap.dedent(body.replace("\\x20", " ")).strip()
 
-    # Also collect imported prompt constants actually used by sub-agents
+    orchestrator_prompts = [
+        ("_planning_node → SystemMessage", textwrap.dedent(prompt_mod.PLANNER_SYSTEM_MESSAGE).strip()),
+        ("_planning_node → planning_prompt", _template(prompt_mod.planner_prompt)),
+        ("_replanning_node → replanning_prompt", _template(prompt_mod.replanner_prompt)),
+        ("_reporting_node → SystemMessage", textwrap.dedent(prompt_mod.REPORTER_SYSTEM_MESSAGE).strip()),
+        ("_reporting_node → reporting_prompt", _template(prompt_mod.reporter_prompt)),
+    ]
+
+    # Also collect imported prompt constants actually used by sub-agents, and the expert prompts
     imported_prompts = {}
     for attr in sorted(dir(mod)):
         if not attr.isupper():
@@ -144,6 +137,10 @@ def main():
         val = getattr(mod, attr, None)
         if isinstance(val, str) and len(val.strip()) > 100:
             imported_prompts[attr] = val.strip()
+    for attr in dir(prompt_mod):
+        if attr.endswith("_EXPERT_PROMPT"):
+            imported_prompts[attr] = getattr(prompt_mod, attr).strip()
+    imported_prompts = dict(sorted(imported_prompts.items()))
 
     # C) Sub-agents
     sub_agents_data = []

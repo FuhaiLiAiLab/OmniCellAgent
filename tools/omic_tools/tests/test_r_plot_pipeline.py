@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import subprocess
 
+import numpy as np
+import pandas as pd
 import pytest
 from test_r_pipeline_contract import cohort, RUNNER
 
@@ -108,6 +110,80 @@ def test_optional_composite_and_pc2_manifest(cohort, monkeypatch):
     assert "DE_results_violin_PC2_2groups.pdf" in names
     assert not any("figure_ABCD" in name or "heatmap" in name for name in names)
     assert "stale.js" not in names
+
+
+def effect_cohort(root, up=12, down=12):
+    """Clean small effects on the CP10K scale: changed genes all stay far below |log2FC| 1. With
+    up == down the effects cancel in each column's sum, so normalizing leaves other genes unchanged."""
+    root.mkdir()
+    rng = np.random.default_rng(20261105)
+    ref = rng.normal(500, 5, (60, 8))
+    alt = rng.normal(500, 5, (60, 8))
+    alt[:up] += 150
+    alt[up:up + down] -= 150
+    for matrix, name in [(ref, "reference"), (alt, "alternate")]:
+        matrix *= 10000 / matrix.sum(axis=0)
+        frame = pd.DataFrame(matrix, columns=[f"{name}_{i}" for i in range(8)])
+        frame.insert(0, "Name", [f"G{i}" for i in range(1, 61)])
+        frame.to_csv(root / f"{name}.csv", index=False)
+    return root
+
+
+def panel_a(root):
+    return pd.read_csv(root / "result/DE_results_panel_A_labeled_genes.csv")
+
+
+def test_volcano_colors_by_fdr_alone_and_labels_ten_per_direction(tmp_path):
+    root = effect_cohort(tmp_path / "small effects")
+    for stage in ("de", "plots"):
+        result = invoke(root, stage)
+        assert result.returncode == 0, result.stdout + result.stderr
+    labeled = panel_a(root)
+    assert labeled["status"].value_counts().to_dict() == {"Up": 10, "Down": 10}
+    assert labeled["is_significant"].all()
+    assert labeled["logFC"].abs().max() < 1
+
+
+def test_label_list_limits_volcano_labels_to_listed_significant_genes(tmp_path):
+    root = effect_cohort(tmp_path / "small effects")
+    # G1 up, G13 down, G40 unchanged: only the two significant ones may be labeled
+    pd.DataFrame({"gene": ["G1", "G13", "G40", "NOT_TESTED"]}).to_csv(root / "list.tsv", sep="\t", index=False)
+    for stage, options in (("de", []), ("plots", ["--label-genes", str(root / "list.tsv")])):
+        result = invoke(root, stage, *options)
+        assert result.returncode == 0, result.stdout + result.stderr
+    assert panel_a(root)["gene_symbol"].tolist() == ["G1", "G13"]
+
+
+def test_missing_label_list_stops_the_plot_stage(tmp_path):
+    root = effect_cohort(tmp_path / "small effects")
+    assert invoke(root, "de").returncode == 0
+    result = invoke(root, "plots", "--label-genes", str(root / "absent.tsv"))
+    assert result.returncode != 0
+    assert "Label gene list not found" in result.stderr
+
+
+def test_volcano_renders_without_a_labeled_gene(tmp_path):
+    """No gene passes FDR, as can happen for a weak cohort: an empty label layer, not a crash."""
+    root = effect_cohort(tmp_path / "no effects", up=0, down=0)
+    for stage in ("de", "plots"):
+        result = invoke(root, stage)
+        assert result.returncode == 0, result.stdout + result.stderr
+    assert panel_a(root).empty
+    assert (root / "result/DE_results_volcano.png").stat().st_size
+
+
+def test_volcano_renders_when_every_gene_is_near_the_fdr_line(tmp_path):
+    """The label band runs from the FDR line to 0.86 of the y maximum; here that band is inverted."""
+    root = effect_cohort(tmp_path / "borderline")
+    assert invoke(root, "de").returncode == 0
+    edit = ("p<-commandArgs(TRUE)[1]; s<-readRDS(p); n<-s$native; "
+            "n$adj.P.Val<-ifelse(n$Gene %in% c('G1','G2','G13'), 0.04, 0.5); s$native<-n; saveRDS(s,p)")
+    changed = subprocess.run(["Rscript", "-e", edit, str(root / "result/analysis_state.rds")],
+                             capture_output=True, text=True)
+    assert changed.returncode == 0, changed.stderr
+    result = invoke(root, "plots")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sorted(panel_a(root)["gene_symbol"]) == ["G1", "G13", "G2"]
 
 
 def test_all_preserves_explicit_optional_pseudobulk(cohort, monkeypatch):

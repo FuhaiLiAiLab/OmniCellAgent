@@ -109,7 +109,7 @@ Written to `<out_dir>/`:
 
 | File | Contents |
 |---|---|
-| `DE_results_table.csv` | cell-level DE: Gene, logFC, AveExpr, t, P.Value, adj.P.Val, B |
+| `DE_results_table.csv` | cell-level DE: Gene, logFC, AveExpr, t, P.Value, adj.P.Val, B. In `run_casestudy.R`, `logFC` is log2(mean disease / mean normal) of linear CP10K (±Inf if a group mean is 0), with limma's estimate in `logFC_limma` and the group means in `mean_ref`, `mean_alt` |
 | `DE_results_table_pseudobulk_donor.csv` | donor-level DE, same columns (opt-in) |
 | `DE_results_volcano.{png,pdf}` | panel A |
 | `DE_results_corrgram_genes.{png,pdf}` | panel B |
@@ -133,7 +133,7 @@ Donor-level FDR < 0.05: 3600   from 135 donors (Healthy 91, Diseased 44)
 ### A — Volcano
 
 Effect size (`logFC`) against evidence (`-log10 P`) for every gene at once, with
-FDR and fold-change cutoffs drawn.
+the FDR cutoff drawn. Genes are colored by FDR alone.
 
 **Why:** it is the only panel that shows the *joint* distribution. Its value here
 is diagnostic rather than decorative — it makes visible that most significant

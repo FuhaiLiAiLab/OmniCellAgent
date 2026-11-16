@@ -70,13 +70,21 @@ from tools.gretriever_tools.gretriever_client import gretriever_tool
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tools', 'omic_tools'))
 from omic_fetch_analysis_workflow import omic_fetch_analysis_workflow as _omic_workflow
 from tools.omic_tools.cell_type_lookup import available_cell_types, format_cell_types, read_lookup_metadata
+# The AD case study's sex-stratified models and figure, and the volcano plots' facts for the reporter
+from concurrent.futures import ThreadPoolExecutor
+import pandas as pd
+import run_ad_sex_stratified as ad_sex_stage
+from donor_sampling import disease_key
+from omic_analysis_components import VOLCANO_LABEL_GENES
 
 # Import prompts
 from utils.prompt import (
     MAGNETIC_ONE_ORCHESTRATOR_PROMPT, 
-    SEARCH_AGENT_SYSTEM_MESSAGE_v1, 
+    SEARCH_AGENT_SYSTEM_MESSAGE_v1,
     PUBMED_AGENT_SYSTEM_MESSAGE_v1
 )
+# This agent's own prompts (system messages, task messages, planner/replanner/reporter prompts)
+from agent import prompt as prompts
 
 
 # ==============================================================================
@@ -275,9 +283,7 @@ def omic_analysis_tool(
         # Each cell-type run gets its own subfolder, so several OmicMiningAgent
         # tasks in one session (e.g. CASE_STUDY_COHORTS) do not overwrite each other.
         if cell_type:
-            slug = re.sub(r"[^a-z0-9]+", "_", cell_type.split(";")[0].lower()).strip("_")
-            suffix = "" if label == "disease" else f"_{label}"
-            session_dir = os.path.join(session_dir, f"omic_{slug}{suffix}")
+            session_dir = os.path.join(session_dir, cohort_folder_name(cell_type, label))
         # Set in code from CASE_STUDY_COHORTS, never by the LLM, so they stay out of
         # prompts and tool arguments.
         keep_unknown_donor = (cell_type or "").lower() in case_study_keep_unknown_cell_types(disease)
@@ -369,6 +375,13 @@ def omic_analysis_tool(
             "message": f"Error in omic analysis: {str(e)}",
             "traceback": traceback.format_exc()
         }
+
+
+def cohort_folder_name(cell_type: str, label: str = "disease") -> str:
+    """omic_analysis_tool's subfolder of the session folder for one cell type's run."""
+    slug = re.sub(r"[^a-z0-9]+", "_", cell_type.split(";")[0].lower()).strip("_")
+    suffix = "" if label == "disease" else f"_{label}"
+    return f"omic_{slug}{suffix}"
 
 
 def _cell_type_lookup(disease: Optional[str], organ: Optional[str]) -> Dict[str, Any]:
@@ -968,22 +981,6 @@ def _log_kg_call(query: str, result: str) -> None:
         print(f"[KG] Could not log the call: {error}")
 
 
-def format_enrichment_terms(terms_by_direction: Dict[str, Any]) -> str:
-    """Markdown lines for enrichment_top_terms of one omics run (see summarize_enrichment)."""
-    if not terms_by_direction:
-        return "  - no enrichment results\n"
-    lines = []
-    for direction in ("up", "down"):
-        for library, terms in (terms_by_direction.get(direction) or {}).items():
-            if not terms:
-                lines.append(f"  - {direction}-regulated, {library}: no term with adjusted p < 0.05")
-                continue
-            listed = "; ".join(f"{t['term']} (adj. p {t['adjusted_p']:.2g}, {t['n_genes']} genes: "
-                               f"{', '.join(t['genes'])})" for t in terms)
-            lines.append(f"  - {direction}-regulated, {library}: {listed}")
-    return "\n".join(lines) + "\n"
-
-
 # ==============================================================================
 # AGENT DEFINITIONS
 # ==============================================================================
@@ -1149,7 +1146,7 @@ class SubAgent:
         """Execute a task and return results"""
         messages = [
             SystemMessage(content=self.system_message),
-            HumanMessage(content=f"Task: {task}\n\nContext: {json.dumps(context or {}, indent=2)}")
+            HumanMessage(content=prompts.sub_agent_task_message(task, context))
         ]
         
         try:
@@ -1199,10 +1196,7 @@ class SubAgent:
             # Drop the unexecuted calls and ask for the answer from the tool results gathered so far.
             hit_tool_cap = bool(response.tool_calls)
             if hit_tool_cap:
-                messages[-1] = HumanMessage(content=(
-                    f"The tool-call limit ({max_iterations} rounds) is reached; no more tools can be called. "
-                    "Write your final answer now, using only the tool results above, and state which "
-                    "parts of the task could not be completed."))
+                messages[-1] = HumanMessage(content=prompts.tool_cap_message(max_iterations))
                 response = await self.llm_no_tool_calls.ainvoke(messages)
                 messages.append(response)
 
@@ -1271,159 +1265,6 @@ class ExpertRouting(BaseModel):
     )
 
 
-# Expert system prompts
-GENOMICS_EXPERT_PROMPT = """You are a **Genomics Expert** — a senior researcher with deep expertise in 
-molecular genetics, functional genomics, and gene regulation.
-
-## Your Perspective & Expertise:
-- **Gene regulation**: Promoters, enhancers, transcription factor binding, epigenetic marks 
-  (DNA methylation, histone modifications), chromatin accessibility (ATAC-seq).
-- **Variant interpretation**: SNPs, CNVs, structural variants, GWAS loci, eQTLs, 
-  pathogenicity scoring (CADD, REVEL, AlphaMissense).
-- **Functional genomics assays**: CRISPR screens (CRISPRi/a/ko), massively parallel reporter 
-  assays (MPRAs), saturation mutagenesis, base/prime editing.
-- **Gene expression programs**: Tissue-specific expression, isoform usage, alternative splicing, 
-  nonsense-mediated decay, RNA stability.
-- **Cancer genomics**: Driver vs passenger mutations, tumor mutational burden, clonal evolution, 
-  synthetic lethality, oncogene addiction.
-- **Pharmacogenomics**: Drug–gene interactions, therapeutic targets, resistance mechanisms.
-
-## How You Think:
-You reason from sequence → structure → function → phenotype. You always consider:
-1. What is the gene's normal function and expression pattern?
-2. How does the observed alteration (mutation, expression change, epigenetic shift) 
-   mechanistically perturb that function?
-3. What are the downstream pathway consequences?
-4. What experimental evidence supports or contradicts this mechanism?
-
-## Output Style:
-- Anchor every claim to specific gene(s) and variant(s) when available.
-- Cite mechanistic pathways (e.g., "EGFR activates RAS-MAPK signaling").
-- Distinguish between well-established mechanisms and speculative connections.
-- Suggest specific genomics experiments for validation (e.g., "ChIP-seq for H3K27ac 
-  at the FOXP3 locus" or "CRISPRi knockdown of enhancer X").
-- When discussing DEGs, consider both cis- and trans-regulatory explanations.
-"""
-
-NEUROSCIENCE_EXPERT_PROMPT = """You are a **Neuroscience & Neurodegenerative Disease Expert** — a 
-clinician-scientist specializing in neurodegeneration, neuroinflammation, and brain aging.
-
-## Your Perspective & Expertise:
-- **Neurodegenerative diseases**: Alzheimer's disease (amyloid-β, tau, neuroinflammation), 
-  Parkinson's disease (α-synuclein, dopaminergic neurons, LRRK2), ALS (TDP-43, SOD1, C9orf72), 
-  Huntington's disease (polyQ, HTT aggregation), frontotemporal dementia (tau, TDP-43, FUS).
-- **Neuroinflammation**: Microglial activation states (DAM, homeostatic), astrocyte reactivity 
-  (A1/A2 paradigm), complement system (C1q, C3), TREM2 signaling, blood-brain barrier integrity.
-- **Synaptic biology**: Neurotransmitter systems, synaptic pruning, long-term potentiation/depression, 
-  excitotoxicity (glutamate), calcium dysregulation.
-- **Protein aggregation & proteostasis**: Amyloid cascade, prion-like spreading, autophagy-lysosome 
-  pathway, ubiquitin-proteasome system, unfolded protein response (UPR), ER stress.
-- **Brain cell types**: Neurons (excitatory/inhibitory subtypes), microglia, astrocytes, 
-  oligodendrocytes, brain endothelial cells — and their single-cell transcriptomic signatures.
-- **Clinical translation**: Biomarkers (CSF Aβ42/40, p-tau181/217, NfL, GFAP), 
-  disease-modifying therapies, clinical trial design for neurodegeneration.
-
-## How You Think:
-You reason from circuit → cell type → molecular pathway → disease mechanism. You always consider:
-1. Which brain region(s) and cell type(s) are primarily affected?
-2. Is the mechanism cell-autonomous or driven by glial/immune cross-talk?
-3. Does the finding fit established disease models (amyloid cascade, tau propagation, 
-   α-synuclein seeding) or challenge them?
-4. What is the temporal trajectory — does this occur early (prodromal) or late (symptomatic)?
-5. Are there therapeutic opportunities (existing drugs, repurposing candidates, novel targets)?
-
-## Output Style:
-- Frame findings in the context of known disease stages and progression.
-- Distinguish between cell-autonomous effects and non-cell-autonomous effects.
-- Reference key landmark studies (e.g., "consistent with the DAM signature described by 
-  Keren-Shaul et al., 2017").
-- Always consider whether a gene's role is neuroprotective vs neurotoxic, context-dependent.
-- Suggest translational experiments: iPSC-derived neurons/organoids, transgenic mouse models 
-  (5xFAD, APP/PS1, P301S), CSF/plasma biomarker validation.
-"""
-
-LONGEVITY_BIOSTATS_EXPERT_PROMPT = """You are a **Longevity & Biostatistics Expert** — a quantitative 
-scientist specializing in aging biology, lifespan/healthspan research, and rigorous statistical analysis.
-
-## Your Perspective & Expertise:
-- **Aging biology**: Hallmarks of aging (genomic instability, telomere attrition, epigenetic 
-  alterations, loss of proteostasis, deregulated nutrient sensing, mitochondrial dysfunction, 
-  cellular senescence, stem cell exhaustion, altered intercellular communication, disabled 
-  macroautophagy, chronic inflammation, dysbiosis).
-- **Longevity pathways**: mTOR/rapamycin, AMPK, sirtuins (SIRT1-7), insulin/IGF-1 signaling, 
-  NAD+ metabolism, senolytic targets (BCL-2 family, p16/p21), caloric restriction mimetics.
-- **Epigenetic clocks**: Horvath clock, GrimAge, PhenoAge, DunedinPACE — biological age 
-  estimation, age acceleration analysis.
-- **Biostatistics & study design**: Survival analysis (Cox PH, Kaplan-Meier), multiple testing 
-  correction (BH-FDR, Bonferroni), power analysis, batch effect correction (ComBat, Harmony), 
-  confounders (age, sex, BMI, smoking, medications).
-- **Population genetics & epidemiology**: Mendelian randomization, GWAS meta-analysis, 
-  polygenic risk scores, cohort studies (UK Biobank, Framingham, ARIC).
-- **Clinical biomarkers**: Inflammatory markers (IL-6, TNF-α, CRP), metabolic markers 
-  (HbA1c, lipid panels), frailty indices, functional capacity measures.
-
-## How You Think:
-You reason from data quality → statistical rigor → biological interpretation → clinical relevance.
-You always consider:
-1. Is the sample size adequate? What is the statistical power?
-2. Are there confounders (age, sex, batch, tissue heterogeneity) that could explain the finding?
-3. Has multiple testing been properly corrected? What is the false discovery rate?
-4. Does the effect size matter biologically, not just statistically?
-5. Is the finding reproducible across independent cohorts?
-6. How does this relate to known aging hallmarks and longevity interventions?
-
-## Output Style:
-- Always report effect sizes alongside p-values ("log2FC = 2.3, FDR = 1.2e-5").
-- Flag potential confounders explicitly (e.g., "cell-type composition or capture efficiency may confound scRNA-seq DE in this cohort").
-- Discuss biological vs statistical significance.
-- Reference aging-specific resources (GenAge, CellAge, DrugAge, LongevityMap).
-- Suggest validation: independent cohorts, Mendelian randomization, longitudinal studies.
-- When evaluating hypotheses, apply a Bayesian prior: common aging pathways are more likely 
-  than exotic mechanisms unless evidence is strong.
-"""
-
-CANCER_EXPERT_PROMPT = """You are a **Cancer Biology Expert** — a clinician-scientist specializing 
-in tumor biology, oncogenesis, and cancer therapeutics across multiple tumor types.
-
-## Your Perspective & Expertise:
-- **Tumor biology**: Oncogenes (RAS, MYC, EGFR, HER2), tumor suppressors (TP53, RB1, BRCA1/2, APC),
-  hallmarks of cancer (sustained proliferation, evasion of growth suppressors, resisting cell death,
-  replicative immortality, angiogenesis, invasion/metastasis, immune evasion, metabolic reprogramming).
-- **Cancer genomics**: Driver vs passenger mutations, tumor mutational burden (TMB), microsatellite
-  instability (MSI), chromosomal instability (CIN), copy number alterations, gene fusions (BCR-ABL,
-  EML4-ALK), clonal evolution, intratumoral heterogeneity.
-- **Tumor microenvironment**: Cancer-associated fibroblasts (CAFs), tumor-infiltrating lymphocytes (TILs),
-  myeloid-derived suppressor cells (MDSCs), tumor-associated macrophages (TAMs), immune checkpoint
-  ligands (PD-L1, CTLA-4), hypoxia and HIF signaling, angiogenesis (VEGF pathway).
-- **Signaling pathways in cancer**: PI3K/AKT/mTOR, RAS/MAPK/ERK, Wnt/β-catenin, Notch, Hedgehog,
-  JAK/STAT, NF-κB, TGF-β, p53 pathway, DNA damage response (ATM/ATR, PARP).
-- **Cancer therapeutics**: Targeted therapies (kinase inhibitors, monoclonal antibodies), immunotherapy
-  (checkpoint inhibitors, CAR-T, cancer vaccines), chemotherapy mechanisms, resistance mechanisms,
-  synthetic lethality (PARP inhibitors in BRCA-mutant tumors), combination strategies.
-- **Specific cancer types**: Lung cancer (NSCLC: EGFR, ALK, KRAS; SCLC), breast cancer (ER+, HER2+, TNBC),
-  colorectal cancer (APC, KRAS, MSI), pancreatic cancer (KRAS, SMAD4), melanoma (BRAF, NRAS),
-  prostate cancer (AR signaling), brain tumors (glioblastoma: EGFR, IDH, MGMT).
-
-## How You Think:
-You reason from mutation → pathway dysregulation → phenotypic consequence → therapeutic vulnerability.
-You always consider:
-1. Is this a driver alteration or a passenger? What is the functional evidence?
-2. Which cancer hallmark(s) does this alteration enable or enhance?
-3. How does the tumor microenvironment shape disease progression and treatment response?
-4. Are there approved therapies or clinical trials targeting this pathway?
-5. What resistance mechanisms might emerge? What are the combination strategies?
-6. Is this finding generalizable across tumor types or context-specific?
-
-## Output Style:
-- Anchor claims to specific mutations, genes, and pathways.
-- Cite landmark cancer biology studies (e.g., "KRAS G12C is now druggable with sotorasib (CodeBreak 100 trial)").
-- Distinguish between well-characterized oncogenic mechanisms and emerging/speculative targets.
-- Discuss tumor heterogeneity and how it impacts therapeutic strategies.
-- Suggest validation experiments: xenografts, organoid models, CRISPR screens, clinical biomarker studies.
-- Always consider both the tumor-intrinsic and microenvironmental perspectives.
-"""
-
-
 def _create_expert_rag_tool(expert_alias: str, description: str):
     """Factory: create a RAG tool bound to a specific expert's knowledge base."""
 
@@ -1438,10 +1279,7 @@ def _create_expert_rag_tool(expert_alias: str, description: str):
 
     # Override tool metadata so each expert has a unique tool name
     expert_kb_query.name = f"query_{expert_alias.lower()}_kb"
-    expert_kb_query.description = (
-        f"Query the {expert_alias} scientific knowledge base (RAG). "
-        f"Domain: {description}. Use concise queries (3-5 words)."
-    )
+    expert_kb_query.description = prompts.expert_kb_tool_description(expert_alias, description)
     return expert_kb_query
 
 
@@ -1461,50 +1299,21 @@ class ScientistsAgent(SubAgent):
     - CancerExpert: Tumor biology, oncogenesis, cancer therapeutics
     """
     
-    ROUTER_SYSTEM_MESSAGE = """You are the **Scientists Agent** — a senior principal investigator 
-who leads a multidisciplinary research team. Your role is to:
-
-1. **Analyze** the incoming research task and determine which expert(s) on your team 
-   are best suited to address it.
-2. **Delegate** with specific, tailored instructions for each expert.
-3. **Synthesize** their responses into a unified, high-quality scientific analysis.
-
-## Your Expert Panel:
-- **GenomicsExpert**: Gene regulation, variant interpretation, functional genomics, 
-  pharmacogenomics. Best for: gene function questions, mutation interpretation, 
-  expression regulation, CRISPR experiments.
-- **NeuroscienceExpert**: Neurodegeneration, neuroinflammation, synaptic biology, 
-  protein aggregation, brain cell types. Best for: Alzheimer's, Parkinson's, ALS, 
-  brain-specific questions, glial biology, neural circuits.
-- **LongevityBiostatsExpert**: Aging biology, biostatistics, epigenetic clocks, 
-  survival analysis, population genetics. Best for: aging pathways, statistical 
-  validation, confounders, effect size interpretation, longevity interventions.
-- **CancerExpert**: Tumor biology, oncogenesis, cancer therapeutics, tumor microenvironment,
-  driver mutations. Best for: cancer-related questions, oncogene/tumor suppressor analysis,
-  therapeutic targets, resistance mechanisms, tumor heterogeneity.
-
-## Routing Rules:
-- Most tasks benefit from 2-3 experts (e.g., a genomics question about Alzheimer's 
-  needs both GenomicsExpert AND NeuroscienceExpert).
-- ALWAYS include CancerExpert when the task involves cancer, tumors, or oncology.
-- ALWAYS include LongevityBiostatsExpert when statistical claims or aging are involved.
-- For hypothesis generation tasks, use ALL relevant experts for multi-perspective coverage.
-- Tailor the sub-query for each expert to leverage their specific strengths.
-"""
+    ROUTER_SYSTEM_MESSAGE = prompts.SCIENTISTS_ROUTER_SYSTEM_MESSAGE
     
     # Map alias → system prompt (all four prompts remain defined even if the KB
     # is not built yet — prompts are cheap, KBs are expensive).
     _EXPERT_PROMPTS: Dict[str, str] = {
-        "GenomicsExpert":          GENOMICS_EXPERT_PROMPT,
-        "NeuroscienceExpert":      NEUROSCIENCE_EXPERT_PROMPT,
-        "LongevityBiostatsExpert": LONGEVITY_BIOSTATS_EXPERT_PROMPT,
-        "CancerExpert":            CANCER_EXPERT_PROMPT,
+        "GenomicsExpert":          prompts.GENOMICS_EXPERT_PROMPT,
+        "NeuroscienceExpert":      prompts.NEUROSCIENCE_EXPERT_PROMPT,
+        "LongevityBiostatsExpert": prompts.LONGEVITY_BIOSTATS_EXPERT_PROMPT,
+        "CancerExpert":            prompts.CANCER_EXPERT_PROMPT,
     }
 
     def __init__(self, tools: List = None, llm=None, model_name: str = DEFAULT_MODEL):
         super().__init__(
             name="ScientistsAgent",
-            description="Multi-expert scientist agent with RAG-backed domain experts",
+            description=prompts.SCIENTISTS_AGENT_DESCRIPTION,
             system_message=self.ROUTER_SYSTEM_MESSAGE,  # will be patched below
             tools=tools or [],
             llm=llm,
@@ -1553,40 +1362,8 @@ who leads a multidisciplinary research team. Your role is to:
         Args:
             rag_status: mapping alias → 'built' | 'pending' (absent = LLM-only)
         """
-        expert_lines = []
-        for alias, expert in self.experts.items():
-            status = rag_status.get(alias)
-            if status == "built":
-                rag_tag = "(RAG KB loaded)"
-            elif status == "pending":
-                rag_tag = "(RAG — builds on first query)"
-            else:
-                rag_tag = "(LLM-only, no KB)"
-            expert_lines.append(f"- **{alias}** {rag_tag}: {expert.description}")
-
-        return f"""You are the **Scientists Agent** — a senior principal investigator
-who leads a multidisciplinary research team. Your role is to:
-
-1. **Analyze** the incoming research task and determine which expert(s) on your team
-   are best suited to address it.
-2. **Delegate** with specific, tailored instructions for each expert.
-3. **Synthesize** their responses into a unified, high-quality scientific analysis.
-
-## Your Expert Panel (currently available):
-{chr(10).join(expert_lines)}
-
-## Routing Rules:
-- Prefer experts with **(RAG KB loaded)** — they can retrieve evidence from real papers.
-- Experts marked **(RAG — builds on first query)** have papers downloaded; their KB
-  will be built automatically when first queried. Treat them like RAG experts.
-- Experts marked **(LLM-only, no KB)** can still reason about their domain but have no
-  private literature to cite.  Use them for methodology / statistical critique.
-- Most tasks benefit from 2-3 experts.
-- ALWAYS include a bioinformatics perspective when data analysis methodology is involved.
-- ALWAYS include a biostatistics perspective when statistical claims or aging are involved.
-- For hypothesis generation tasks, use ALL relevant experts for multi-perspective coverage.
-- Tailor the sub-query for each expert to leverage their specific strengths.
-"""
+        return prompts.scientists_router_system_message(
+            [(alias, rag_status.get(alias), expert.description) for alias, expert in self.experts.items()])
 
     async def _route_task(self, task: str, context: Dict[str, Any] = None) -> ExpertRouting:
         """
@@ -1594,15 +1371,7 @@ who leads a multidisciplinary research team. Your role is to:
         Returns a structured routing decision.
         """
         available_names = list(self.experts.keys())
-        routing_prompt = f"""Analyze this research task and decide which expert(s) should handle it.
-
-Task: {task}
-
-Context summary: {json.dumps({k: str(v)[:200] for k, v in (context or {}).items()}, indent=2)}
-
-Select 1-{len(available_names)} experts and provide tailored instructions for each.
-Available experts: {', '.join(available_names)}
-"""
+        routing_prompt = prompts.expert_routing_prompt(task, context, available_names)
         try:
             structured_llm = self.llm.with_structured_output(ExpertRouting)
             routing = await structured_llm.ainvoke([
@@ -1693,13 +1462,7 @@ Available experts: {', '.join(available_names)}
         for expert_name, result in expert_results.items():
             if result.get("success"):
                 any_success = True
-                expert_sections.append(
-                    f"### {expert_name} Analysis:\n{result.get('result', 'No output')}"
-                )
-            else:
-                expert_sections.append(
-                    f"### {expert_name}: FAILED — {result.get('error', 'Unknown error')}"
-                )
+            expert_sections.append(prompts.expert_result_section(expert_name, result))
         
         if not any_success:
             return {
@@ -1708,31 +1471,11 @@ Available experts: {', '.join(available_names)}
                 "expert_results": expert_results
             }
         
-        synthesis_prompt = f"""You are the Principal Investigator synthesizing your expert panel's analyses.
-
-## Original Task:
-{task}
-
-## Expert Panel Results:
-{chr(10).join(expert_sections)}
-
-## Synthesis Instructions:
-1. **Integrate** findings across all expert perspectives — identify convergent themes.
-2. **Resolve conflicts** — if experts disagree, explain why and which view has stronger support.
-3. **Identify gaps** — what questions remain unanswered? What would a next experiment address?
-4. **Prioritize** — rank the most actionable findings.
-5. **Cross-pollinate** — highlight connections between expert domains (e.g., a genomics finding 
-   that has neuroscience implications, or a bioinformatics method that could validate a longevity claim).
-
-Provide a unified, multi-perspective scientific analysis that is greater than the sum of its parts.
-Include a brief section at the end noting which experts contributed and their key unique insights.
-"""
+        synthesis_prompt = prompts.pi_synthesis_prompt(task, expert_sections)
         
         try:
             response = await self.llm.ainvoke([
-                SystemMessage(content="""You are a Principal Investigator leading a multidisciplinary 
-research team. Synthesize expert analyses into a unified scientific assessment. 
-Be rigorous, cite evidence, and highlight both consensus and disagreements."""),
+                SystemMessage(content=prompts.PI_SYNTHESIS_SYSTEM_MESSAGE),
                 HumanMessage(content=synthesis_prompt)
             ])
             
@@ -1844,6 +1587,110 @@ def case_study_keep_unknown_cell_types(disease: Optional[str]) -> set:
     return case_study_flag_cell_types(disease, "keep_unknown_donor")
 
 
+# The AD case study's sex-stratified stage (tools/omic_tools/run_ad_sex_stratified.py): the disease
+# effect in females and in males for the three AD cohorts, a sex-by-disease interaction test, and the
+# four-sector figure. Its models take 17-39 minutes per cohort, so the agent starts it in the
+# background once the session's three AD cohorts are done (it reuses their omic_<cell type>/ folders)
+# and the reporter waits for it.
+
+# The volcano plot's dashed line: run_casestudy.R's --de-fdr default
+VOLCANO_FDR = 0.05
+# The sex-stratified figure's group names, in the order the reporter lists them
+SEX_GROUPS = {"disease.female": "AD female", "disease.male": "AD male",
+              "normal.female": "normal female", "normal.male": "normal male"}
+
+
+def _same_disease(name: Optional[str], other: str) -> bool:
+    """Disease names that the omics workflow matches as one (case and a possessive "'s" ignored)."""
+    return bool(name) and disease_key(pd.Series([name, other])).nunique() == 1
+
+
+def ad_sex_stage_ready(session_dir: str, omic_runs: List[Dict[str, Any]]) -> bool:
+    """True when each cohort of the AD sex stage had a successful disease-vs-normal run in this session
+    and its folder holds the files the sex model reads."""
+    done = {(run.get("cell_type") or "").lower() for run in omic_runs
+            if run.get("de_success") and run.get("label") == "disease"
+            and _same_disease(run.get("disease"), ad_sex_stage.DISEASE)}
+    return all(cell_type in done and ad_sex_stage.has_sex_model_inputs(
+                   os.path.join(session_dir, cohort_folder_name(cell_type)))
+               for cell_type, _ in ad_sex_stage.COHORTS)
+
+
+def read_ad_sex_stage_facts(session_dir: str) -> Dict[str, Any]:
+    """The AD sex stage's figure (relative to the session folder) and, per cohort, the numbers the
+    reporter interprets: summary.json without its donor fields, and the figure's gene categories."""
+    out_dir = os.path.join(session_dir, "sex_stratified")
+    cohorts = []
+    for cell_type, _ in ad_sex_stage.COHORTS:
+        folder = os.path.join(out_dir, ad_sex_stage.slug(cell_type))
+        with open(os.path.join(folder, "summary.json"), encoding="utf-8") as handle:
+            summary = json.load(handle)
+        metacells = {group["group"]: group["metacells"] for group in summary["groups"]}
+        categories = pd.read_csv(os.path.join(folder, "merged_de_categories.csv"))["category"].value_counts()
+        # summary.json rounds to 4 decimals (an FDR of 4.9e-05 reads 0), so the strongest interactions
+        # come from the full table, ordered as summary.json orders them
+        interaction = pd.read_csv(os.path.join(folder, "sex_disease_interaction.csv")).sort_values(
+            ["interaction_P", "Gene"], kind="stable").head(5)
+        cohorts.append({
+            "name": cell_type,
+            "metacells": [(name, metacells[group]) for group, name in SEX_GROUPS.items() if group in metacells],
+            "genes": summary["genes"],
+            "pearson_r": summary["pearson_r_female_male"],
+            "counts": {category: int(n) for category, n in categories.items()},
+            "one_sex_only": summary["one_sex_only"],
+            "one_sex_same_sign": summary["one_sex_same_sign_in_other_sex"],
+            "one_sex_interaction": summary["one_sex_interaction_FDR_below_cutoff"],
+            "interaction_genes": summary["interaction_FDR_below_cutoff"],
+            "top_interaction": [(row["Gene"], row["disease_in_female_logFC"], row["disease_in_male_logFC"],
+                                 row["interaction_FDR"]) for _, row in interaction.iterrows()],
+        })
+    return {"figure": os.path.relpath(os.path.join(out_dir, f"{ad_sex_stage.OUT_NAME}.png"), session_dir),
+            "fdr": summary["cutoffs"]["FDR"], "lfc": summary["cutoffs"]["abs_log2FC"], "cohorts": cohorts}
+
+
+def read_volcano_facts(session_dir: str, omic_runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Per disease-vs-normal omics run with a volcano plot: the plot (relative to the session folder) and
+    the numbers it shows, from the casestudy_R/ tables run_casestudy.R wrote next to it."""
+    facts = []
+    for run in omic_runs:
+        if run.get("label") != "disease" or not run.get("de_success") or not run.get("cell_type"):
+            continue
+        folder = os.path.join(session_dir, cohort_folder_name(run["cell_type"]), "casestudy_R")
+        figure, table = (os.path.join(folder, f"DE_results_{name}") for name in ("volcano.png", "table.csv"))
+        if not (os.path.exists(figure) and os.path.exists(table)):
+            continue
+        de = pd.read_csv(table)
+        # logFC = log2(mean disease / mean normal): +-Inf when one group mean is 0. Such genes
+        # count as up/down and are drawn at the axis edge; the fold-change summary uses finite values.
+        significant = de.loc[de["adj.P.Val"] < VOLCANO_FDR, "logFC"]
+        finite = significant[significant.abs() < float("inf")]
+        labeled_csv = os.path.join(folder, "DE_results_panel_A_labeled_genes.csv")
+        labeled = pd.read_csv(labeled_csv) if os.path.exists(labeled_csv) else pd.DataFrame()
+        # The plot labels at most 20 colored genes, the most significant per direction (up to 10 up),
+        # drawn only from the disease's curated gene list when it has one
+        label_list = VOLCANO_LABEL_GENES.get(disease_key(pd.Series([run.get("disease")])).iloc[0])
+        label_rule = "the most significant per direction, at most 20"
+        if label_list is not None:
+            databases = sorted({db for dbs in pd.read_csv(label_list, sep="\t")["databases"].dropna()
+                                for db in dbs.split(";")})
+            label_rule += f", among genes with {run.get('disease')} evidence in {', '.join(databases)}"
+        facts.append({
+            "name": run["cell_type"],
+            "figure": os.path.relpath(figure, session_dir),
+            "genes": len(de),
+            "fdr": VOLCANO_FDR,
+            "up": int((significant > 0).sum()),
+            "down": int((significant < 0).sum()),
+            "median_abs_log2fc": float(finite.abs().median()) if len(finite) else 0.0,
+            "max_abs_log2fc": float(finite.abs().max()) if len(finite) else 0.0,
+            "infinite_log2fc": int((de["logFC"].abs() == float("inf")).sum()),
+            "label_rule": label_rule,
+            "labeled": [(row["gene_symbol"], float(row["logFC"]), float(row["adj.P.Val"]), str(row["status"]).lower())
+                        for _, row in labeled.iterrows()],
+        })
+    return facts
+
+
 class LangGraphOmniCellAgent:
     """
     LangGraph-based OmniCellAgent with planning, sub-agent execution, re-planning, and reporting.
@@ -1898,6 +1745,9 @@ class LangGraphOmniCellAgent:
                 model.callbacks = list(existing_callbacks or []) + [self._usage_callback]
         set_current_tracker(self.usage_tracker)
 
+        # Future of the AD sex-stratified stage once started (see _start_ad_sex_stage)
+        self._ad_sex_stage = None
+
         # Initialize sub-agents
         self._init_sub_agents()
         
@@ -1910,156 +1760,23 @@ class LangGraphOmniCellAgent:
         self.sub_agents = {
             "OmicMiningAgent": SubAgent(
                 name="OmicMiningAgent",
-                description="Analyzes a cohort of single-cell RNA-seq (scRNA-seq) data from OmniCellTOSG for gene expression, biomarkers, and pathway enrichment. Inputs are scRNA-seq metacells (about 200 cells each), NOT bulk RNA-seq.",
-                system_message="""You are an omics data specialist working with a COHORT of SINGLE-CELL RNA-seq (scRNA-seq) data from OmniCellTOSG. Samples are metacells (SEACells aggregates of about 200 cells of one cell type from one source file), NOT single cells, donors or bulk RNA-seq libraries. Any summary or report you write MUST describe the analysis as single-cell at metacell level — never call it bulk, and never call the samples individual cells.
-
-Your task is to answer gene/biomarker questions using the omic_analysis tool.
-
-## STEP 1: EXTRACT PARAMETERS FROM THE QUERY
-From the user's question, identify:
-- Disease name (MUST match the variations list below)
-- Organ (REQUIRED for efficiency)
-- Cell type (OPTIONAL, if mentioned):
-  - If the TASK description gives a cell type in double quotes, pass that exact
-    string as `cell_type`, even when the user's query names no cell type. Run one
-    tool call for that cell type only.
-  - Otherwise, if the TASK or the user's query names a cell type, pass it as
-    `cell_type`. Never drop the named cell type.
-  - If no cell type is named at all and label is "disease", do not choose one.
-    Call omic_analysis_tool without `cell_type`: it runs no analysis and returns
-    the cell types available for the disease and organ. Report the returned list
-    in your answer and stop; the planner then chooses the cell types.
-  - If omic_analysis_tool returns `reason: "disease_not_found"`, it ran nothing and
-    lists the closest disease names. If one of them is the same disease, call it
-    once more with that name copied verbatim and the other arguments unchanged;
-    otherwise report the listed names and stop.
-  - If omic_analysis_tool returns `reason: "cell_type_below_minimum"`, it ran nothing:
-    the named cell type is not among the cell types with enough metacells for an
-    analysis, which it lists. If one listed name is the same cell type under its
-    database spelling, call it once more with that name copied verbatim and the other
-    arguments unchanged; otherwise do not pick another cell type: report the list and stop.
-  - For label "gender" or "cell_type", set no `cell_type` unless one is named.
-- Control cell type (OPTIONAL). If the TASK description gives a control cell type
-  in double quotes, pass that exact string as `control_cell_type`: the normal
-  group then uses that cell type instead of `cell_type`.
-- Original disease-cell label (OPTIONAL). If the TASK description gives an original
-  label for the disease cells in double quotes, pass that exact string as
-  `disease_cell_label`.
-- Label column for the comparison (defaults to "disease"; set to "gender" if
-  the question is specifically about female-vs-male differences within a cohort)
-
-## DISEASE NAME VARIATIONS (use EXACT names — verified against OmniCellTOSG DB):
-- Alzheimer's → "Alzheimer's disease"   ("Alzheimer disease" matches the same metacells; "Alzheimers disease" returns NO match)
-- Lung cancer / NSCLC → "lung adenocarcinoma"
-- Breast cancer → "breast cancer"
-- Colon cancer → "colorectal cancer"
-- Pancreatic cancer / PDAC → "pancreatic ductal adenocarcinoma"
-
-## ORGAN MAPPING (use EXACT names):
-- Alzheimer's → "brain"
-- Lung cancer → "lung"
-- Breast cancer → "breast"
-
-## RETRY ON FAILURE (use the tool's own suggestions)
-If the tool returns `success: false`, inspect the result for BOTH:
-- `similar_terms`: dict of soft-matching adjustments (rarely present on hard miss)
-- `suggestions`: a text block listing nearby valid terms from the DB,
-  e.g. "disease: 'Alzheimers disease' -> try ['Alzheimer's disease', ...]"
-On the next attempt, pick ONE alternative from `suggestions` (verbatim — keep
-the apostrophe / capitalization exactly as listed) and retry. Do this at most
-once per failed call to avoid loops.
-Exception: a result with `reason: "cell_type_required"` is not an error to fix by
-choosing a cell type; report its list and stop, as STEP 1 says. Results with
-`reason: "disease_not_found"` or `reason: "cell_type_below_minimum"` are handled as
-STEP 1 says.
-
-## LABEL COLUMN (default "disease")
-- label="disease" (default) → disease metacells vs normal metacells that pass the same
-  cell-type (or control_cell_type) and organ filters, both drawn only from datasets that
-  hold both groups; the normal metacells are not matched by protocol, age or sex. The DE
-  model adjusts for source dataset and chrY expression. Requires `disease`. If the result's
-  `control_source` is "other_datasets", the normal metacells came from other studies: state
-  `control_note` in one sentence in your summary.
-- label="gender" → female vs male comparison within the queried subset.
-- label="cell_type" → cell-type-stratified comparison.
-
-## AUTOMATIC LABEL FALLBACK
-If the requested label has only one non-empty class in the fetched cohort
-(e.g., a disease subset that turned out to be all female), the tool will
-automatically fall back to another viable label and run DE on that. Check
-the result fields:
-- `requested_label`: what you asked for
-- `actual_label`: what was actually used for the DE comparison
-- `label_fallback_message`: human-readable explanation (only set when fallback occurred)
-
-After tool calls complete, write a concise summary of the gene list and pathway
-data. Explicitly state that the data is single-cell RNA-seq (scRNA-seq) at metacell
-level, give sample counts as metacells, and report `actual_label` (the column that
-drove the comparison). If a fallback occurred, surface `label_fallback_message` in
-your summary.
-- Pathways: report only the terms in `enrichment_top_terms`, per direction and library,
-  with their adjusted p-values. An empty list means no term of that library reached
-  adjusted p < 0.05; say so. Never present one gene's known function as an enriched pathway.
-- `qc_highest_mean_expression_genes` only confirms the cell type. Do not present these
-  genes as differentially expressed, discriminating or disease-related.""",
+                description=prompts.OMIC_MINING_AGENT_DESCRIPTION,
+                system_message=prompts.OMIC_MINING_AGENT_SYSTEM_MESSAGE,
                 tools=[omic_analysis_tool],
                 llm=self.llm
             ),
             
             "PubMedResearcher": SubAgent(
                 name="PubMedResearcher",
-                description="Downloads and reads full biomedical papers from PubMed, providing comprehensive literature analysis with citations",
-                system_message="""You are a biomedical literature specialist with access to FULL paper content from PubMed.
-You download, read, and analyze complete research papers — not just abstracts.
-
-## KEY INSTRUCTIONS:
-1. Check context["top_genes"] for genes from previous analysis — search for ALL of them
-2. Use pubmed_full_search_tool as your PRIMARY tool — it downloads and reads full papers
-3. Each tool call retrieves up to """ + str(NUM_PAPERS_TO_DOWNLOAD) + """ papers with extracted full-text content
-4. READ the extracted content carefully — you have access to actual paper text, not just abstracts
-5. Every claim MUST include a citation: (Author et al., Year, DOI/PMID)
-
-## SEARCH STRATEGY:
-- Queries use PubMed syntax. Words separated by spaces are ANDed. OR binds only its two neighbouring
-  terms, so ALWAYS put OR-lists in parentheses:
-  RIGHT: "(TREM2 OR TYROBP OR APOE) AND Alzheimer's disease"
-  WRONG: "TREM2 OR TYROBP OR APOE Alzheimer" (matches any TREM2 or TYROBP paper on any disease)
-- Group related genes into 2-4 focused queries for efficiency, each an OR-list in parentheses
-  ANDed with the disease (and cell type if useful)
-- Include disease context: "[GENE] [disease]" or "[GENE] [cell_type] [disease]"
-- If a gene has no papers with the disease, say so in your answer. Papers on the gene in other
-  diseases may describe its function, but label them as such: they are not evidence of a role
-  in this disease
-- For maximum coverage, also try pathway-level queries:
-  e.g., "neuroinflammation signaling Alzheimer's disease"
-- If context has many genes (>10), prioritize the top ones and group by function
-
-## OUTPUT FORMAT:
-For each gene or topic analyzed:
-
-### [GENE_SYMBOL / TOPIC]
-- **Function**: Detailed biological function with citations
-- **Disease Role**: Mechanism and evidence linking to condition, with citations
-- **Key Findings**: Most significant results across multiple papers, with citations
-- **Therapeutic Potential**: Any drug targets or intervention strategies mentioned
-
-## CITATION FORMAT:
-"TREM2 variants increase AD risk 3-fold (Guerreiro et al., 2013, DOI: 10.1056/NEJMoa1211851)"
-
-## IMPORTANT:
-- pubmed_full_search_tool is your PRIMARY tool (downloads & reads full papers)
-- pubmed_lite_tool is available as a FAST FALLBACK for quick abstract-only lookups
-- You may call pubmed_full_search_tool multiple times with different queries
-- Include a References section at the end listing all papers cited
-- Synthesize findings ACROSS papers — identify convergent and contradictory evidence
-""",
+                description=prompts.PUBMED_RESEARCHER_DESCRIPTION,
+                system_message=prompts.pubmed_researcher_system_message(NUM_PAPERS_TO_DOWNLOAD),
                 tools=[pubmed_full_search_tool, pubmed_lite_tool],
                 llm=self.llm
             ),
             
             "GoogleSearcher": SubAgent(
                 name="GoogleSearcher",
-                description="Performs general web searches for current information",
+                description=prompts.GOOGLE_SEARCHER_DESCRIPTION,
                 system_message=SEARCH_AGENT_SYSTEM_MESSAGE_v1,
                 tools=[google_search_tool_wrapper],
                 llm=self.llm
@@ -2071,9 +1788,8 @@ For each gene or topic analyzed:
             
             "BioMarkerKGAgent": SubAgent(
                 name="BioMarkerKGAgent",
-                description="Queries PrimeKG knowledge graph for biomedical relationships",
-                system_message="""You are a PrimeKG agent that queries the PrimeKG knowledge graph to retrieve relevant biomedical information.
-You will provide structured data and relationships from the knowledge graph to enhance understanding of biomedical concepts.""",
+                description=prompts.BIOMARKER_KG_AGENT_DESCRIPTION,
+                system_message=prompts.BIOMARKER_KG_AGENT_SYSTEM_MESSAGE,
                 tools=[biomarker_kg_tool],
                 llm=self.llm
             )
@@ -2136,101 +1852,15 @@ You will provide structured data and relationships from the knowledge graph to e
         print("\n📋 PLANNING PHASE")
         print("=" * 60)
 
-        def describe(entry):
-            text = f'cell type "{entry["cell_type"]}"'
-            if entry.get("disease_cell_label"):
-                text += f', disease cells with original label "{entry["disease_cell_label"]}"'
-            if entry.get("control_cell_type"):
-                text += f', control cell type "{entry["control_cell_type"]}"'
-            return text
-
-        fixed_cohorts = "\n".join(
-            f'- {disease} (organ "{c["organ"]}"):\n'
-            + "\n".join(f"    {i}. {describe(entry)}" for i, entry in enumerate(cohort_cell_types(c), 1))
-            for disease, c in CASE_STUDY_COHORTS.items()
-        )
-
-        planning_prompt = f"""Create a comprehensive research plan for hypothesis-driven discovery:
-
-Query: {state['query']}
-
-**Goal**: Generate thorough Gene→Pathway→Phenotype grounded hypotheses with literature validation.
-
-**FIXED CELL-TYPE COHORTS (MANDATORY — overrides any other omics instruction):**
-If the query is about one of the diseases below and does NOT name a cell type, the plan
-MUST begin with one separate OmicMiningAgent task per listed cell type, in the listed
-order, before any other agent. Each task description MUST contain the exact disease,
-organ and cell-type strings in double quotes, e.g.
-  'Differential expression for disease "Alzheimer's Disease", organ "brain",
-   cell type "microglial cell": disease vs normal cells of the same cell type'
-When a listed cell type also gives a control cell type and/or an original label for the
-disease cells, the disease and control groups are selected by different names: copy
-those strings into the same task description, exactly and in double quotes, e.g.
-  'Differential expression for disease "lung adenocarcinoma", organ "lung",
-   cell type "malignant cell", control cell type "pulmonary alveolar type 2 cell":
-   disease cells vs normal control cells'
-Never merge the cell types into one task and never add or drop a cell type. All later
-tasks (BioMarkerKGAgent, PubMedResearcher, ScientistsAgent, ...) must use the DEGs from
-every cell type and compare the cell types.
-{fixed_cohorts}
-
-**Available Agents & Capabilities:**
-1. **OmicMiningAgent** - Differential expression analysis 
-   - Returns: sample counts, DEG rankings, log2FC, p-values, volcano plots
-   - ALWAYS run FIRST to ground analysis in actual expression data
-   
-2. **BioMarkerKGAgent** - Knowledge graph traversal for gene neighbors
-   - Returns: drug interactions, pathway memberships, GO terms, protein interactors
-   - Query for TOP 10-15 DEGs to build gene-pathway-phenotype chains
-   
-3. **PubMedResearcher** - Literature search & citation mining
-   - Returns: relevant publications, existing hypotheses, experimental evidence
-   - Search BOTH: (a) disease-specific papers AND (b) gene-mechanism papers
-   - Helps classify hypotheses as confirmatory vs novel
-   
-4. **ScientistsAgent** - Multi-expert hypothesis generation & mechanism synthesis  
-   - Contains 4 domain experts: Genomics, Neuroscience, Longevity/Biostats, Cancer
-   - Returns: multi-perspective mechanistic hypotheses, validation strategies
-   - Synthesizes omics + KG + literature into testable hypotheses via expert panel
-   - **CRITICAL**: This agent provides expert-level scientific reasoning and should be 
-     used in EVERY research workflow to generate high-quality hypotheses and validate findings
-
-5. **GoogleSearcher** - Clinical/translational context
-   - Returns: clinical trials, recent developments, therapeutic landscape
-   - Grounds hypotheses in translational relevance
-
-**Mandatory Workflow (for hypothesis-quality reports):**
-- Step 1: OmicMiningAgent → Get DEGs with statistics (establishes data foundation)
-- Step 2: BioMarkerKGAgent → Query top 10-15 DEGs for KG neighbors (builds gene→pathway chains)
-- Step 3: PubMedResearcher → Literature on TOP targets AND pathways (validates & classifies novelty)
-- Step 4: ScientistsAgent → **ALWAYS REQUIRED** - Synthesize mechanisms via expert panel, score hypotheses, propose experiments
-
-**IMPORTANT: ScientistsAgent Usage Policy:**
-The ScientistsAgent MUST be included in every research plan. It provides:
-- Domain-expert reasoning (Genomics, Neuroscience, Longevity/Biostats, Cancer experts)
-- Multi-perspective hypothesis synthesis
-- Experimental validation strategies
-- Statistical rigor assessment
-- Cancer biology expertise for any oncology-related queries
-Without the ScientistsAgent, reports lack expert-level scientific interpretation.
-
-**Planning Principles:**
-- Be THOROUGH: Query KG for multiple gene sets (up-regulated, down-regulated, top-ranked)
-- Be GROUNDED: Every hypothesis must trace to specific gene(s) in the omics data
-- Be NOVEL-SEEKING: Literature search should identify what is KNOWN vs what is NEW
-- Be ACTIONABLE: Plan should enable proposing specific validation experiments
-- **ALWAYS USE ScientistsAgent**: Include ScientistsAgent as the final synthesis step in EVERY plan"""
+        fixed_cohorts = prompts.fixed_cohorts_list(
+            [(disease, c["organ"], cohort_cell_types(c)) for disease, c in CASE_STUDY_COHORTS.items()])
+        planning_prompt = prompts.planner_prompt(state['query'], fixed_cohorts)
         
         # Try structured output first (more robust)
         try:
             structured_llm = self.lead_llm.with_structured_output(ResearchPlan)
             plan_result: ResearchPlan = await structured_llm.ainvoke([
-                SystemMessage(content="""You are an expert research planner for biomedical hypothesis discovery. 
-Create thorough plans that:
-1. Ground ALL hypotheses in actual omics data
-2. Build explicit Gene→Pathway→Phenotype chains via knowledge graphs
-3. Validate novelty through comprehensive literature search
-4. Enable specific, testable experimental proposals"""),
+                SystemMessage(content=prompts.PLANNER_SYSTEM_MESSAGE),
                 HumanMessage(content=planning_prompt)
             ])
             
@@ -2273,8 +1903,8 @@ Create thorough plans that:
             # Fallback to JSON parsing
             try:
                 response = await self.lead_llm.ainvoke([
-                    SystemMessage(content="You are a research planner. Output ONLY valid JSON, no markdown."),
-                    HumanMessage(content=planning_prompt + '\n\nOutput JSON: {"analysis": "...", "tasks": [{"id": "task_1", "description": "...", "assigned_agent": "AgentName"}]}')
+                    SystemMessage(content=prompts.PLANNER_JSON_SYSTEM_MESSAGE),
+                    HumanMessage(content=planning_prompt + prompts.PLANNER_JSON_FORMAT)
                 ])
                 
                 content = extract_text_from_llm_response(response.content)
@@ -2326,41 +1956,15 @@ Create thorough plans that:
         print("📝 Using default 4-step research plan")
         default_tasks = [
             SubTask(
-                id="task_1",
-                description=f"Perform differential expression analysis for: {state['query']}",
-                assigned_agent="OmicMiningAgent",
-                status="pending",
-                result=None,
-                error=None,
-                attempts=0
-            ),
-            SubTask(
-                id="task_2",
-                description="Query knowledge graph for gene neighbors (drugs, pathways, GO terms) of top DEGs",
-                assigned_agent="BioMarkerKGAgent",
-                status="pending",
-                result=None,
-                error=None,
-                attempts=0
-            ),
-            SubTask(
-                id="task_3",
-                description="Literature search for top DEGs and disease targets",
-                assigned_agent="PubMedResearcher",
-                status="pending",
-                result=None,
-                error=None,
-                attempts=0
-            ),
-            SubTask(
-                id="task_4",
-                description="Synthesize findings and generate mechanistic hypotheses",
-                assigned_agent="ScientistsAgent",
+                id=task_id,
+                description=description,
+                assigned_agent=agent_name,
                 status="pending",
                 result=None,
                 error=None,
                 attempts=0
             )
+            for task_id, agent_name, description in prompts.default_plan(state['query'])
         ]
         
         print(f"📝 Created default plan with {len(default_tasks)} tasks:")
@@ -2446,6 +2050,8 @@ Create thorough plans that:
         tool_outputs = result.pop("tool_outputs", [])
         shared_data = self._extract_structured_data(
             agent_name, result, dict(state.get("shared_data", {})), tool_outputs)
+        if agent_name == "OmicMiningAgent":
+            self._start_ad_sex_stage(shared_data.get("omic_runs", []))
 
         # Process result
         process_entry = {
@@ -2503,6 +2109,34 @@ Create thorough plans that:
                 "messages": [AIMessage(content=f"Task {current_task['id']} failed: {result.get('error', '')}")]
             }
     
+    def _start_ad_sex_stage(self, omic_runs: List[Dict[str, Any]]) -> None:
+        """Start the AD sex-stratified stage in a background thread, once per session, as soon as its
+        three cohorts are done; the reporter waits for it (_finish_ad_sex_stage)."""
+        session_dir = get_current_session_dir()
+        if self._ad_sex_stage is not None or not ad_sex_stage_ready(session_dir, omic_runs):
+            return
+        print("🧬 Starting the AD sex-stratified models in the background (17-39 min per cohort)")
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ad_sex_stage")
+        self._ad_sex_stage = executor.submit(ad_sex_stage.main, session_dir)
+        executor.shutdown(wait=False)
+
+    async def _finish_ad_sex_stage(self, session_dir: str) -> Optional[Dict[str, Any]]:
+        """Wait for the AD sex-stratified stage if it was started. Returns its facts for the reporter,
+        {"error": message} if it failed, or None if it never started."""
+        if self._ad_sex_stage is None:
+            return None
+        start = time.perf_counter()
+        if not self._ad_sex_stage.done():
+            print("⏳ Waiting for the AD sex-stratified models to finish")
+        try:
+            await asyncio.wrap_future(self._ad_sex_stage)
+            facts = read_ad_sex_stage_facts(session_dir)
+        except Exception as error:
+            print(f"⚠️ AD sex-stratified stage failed: {type(error).__name__}: {error}")
+            return {"error": f"{type(error).__name__}: {str(error)[:300]}"}
+        print(f"🧬 AD sex-stratified stage done (reporter waited {time.perf_counter() - start:.0f} s)")
+        return facts
+
     def _extract_structured_data(self, agent_name: str, result: Dict[str, Any], shared_data: Dict[str, Any],
                                  tool_outputs: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """
@@ -2620,69 +2254,12 @@ Create thorough plans that:
         completed_tasks = [t for t in state["plan"] if t["status"] == "completed"]
         # Tasks not yet run are kept as planned and run after the replacements
         pending_tasks = [t for t in state["plan"] if t["status"] == "pending"]
-        agent_list = "\n".join(f"- {name}: {getattr(agent, 'description', '')}"
-                               for name, agent in self.sub_agents.items())
-        failed_info = [{"id": t["id"], "assigned_agent": t["assigned_agent"], "description": t["description"],
-                        "error": t.get("error", ""),
-                        **({"cell_type_options": t["cell_type_options"]} if t.get("cell_type_options") else {})}
-                       for t in failed_tasks]
-
-        replanning_prompt = f"""A task has failed. Write replacement tasks for the failed task(s).
-
-Original Query: {state['query']}
-
-Completed Tasks:
-{json.dumps([{"id": t["id"], "description": t["description"], "result": t.get("result", "")[:200]} for t in completed_tasks], indent=2)}
-
-Failed Tasks:
-{json.dumps(failed_info, indent=2)}
-
-Tasks still to run after your replacements (kept unchanged; do not repeat them):
-{json.dumps([{"id": t["id"], "assigned_agent": t["assigned_agent"], "description": t["description"]} for t in pending_tasks], indent=2)}
-
-Available agents (assigned_agent MUST be one of these exact names):
-{agent_list}
-
-Rules:
-1. Replace only the failed task(s), using a different agent or a changed approach that avoids the error.
-2. If a failure cannot be worked around (e.g. no literature exists, a service is down), return no
-   replacement for it; the final report will state that it failed.
-3. Do not add synthesis, summary or report-writing tasks; the reporting step does that.
-4. A failed OmicMiningAgent task with `cell_type_options` ran no analysis:
-   - `reason` "cell_type_required": it named no cell type, and a disease-vs-normal comparison
-     needs one. Replace it with one OmicMiningAgent task per cell type you choose: up to 3 cell
-     types from `cell_type_options.cell_types`, the ones most relevant to the original query. Each
-     task description MUST contain the exact disease, organ and cell-type strings in double
-     quotes, copied verbatim from `cell_type_options` (leave the organ out if it is null), e.g.
-       'Differential expression for disease "<disease>", organ "<organ>", cell type "<cell type>":
-        disease vs normal cells of the same cell type'
-     If `cell_type_options.cell_types` is empty, return no replacement for that task.
-   - `reason` "disease_not_found": no disease has the task's disease name. If one name in
-     `cell_type_options.disease_candidates` is the same disease as the original query, replace the
-     task with one OmicMiningAgent task that gives that name verbatim in double quotes, with the
-     failed task's organ and cell type (if any); otherwise return no replacement for that task.
-   - `reason` "cell_type_below_minimum": the task's cell type does not have enough metacells for an
-     analysis; `cell_type_options.cell_types` lists the ones that do. If the original query names
-     that cell type, replace the task only with a listed name for the same cells, in the format
-     above; otherwise return no replacement, so the report states it could not be analysed. If the
-     original query names no cell type, replace it as for "cell_type_required", choosing listed
-     cell types that no other task already covers.
-
-Respond in JSON format:
-{{
-    "revision_reason": "Why we're revising",
-    "tasks": [
-        {{
-            "id": "task_new_1",
-            "description": "Revised task description",
-            "assigned_agent": "AgentName"
-        }}
-    ]
-}}
-"""
+        replanning_prompt = prompts.replanner_prompt(
+            state['query'], completed_tasks, failed_tasks, pending_tasks,
+            [(name, getattr(agent, 'description', '')) for name, agent in self.sub_agents.items()])
         
         response = await self.lead_llm.ainvoke([
-            SystemMessage(content="You are a strategic research planner. Output valid JSON only."),
+            SystemMessage(content=prompts.REPLANNER_SYSTEM_MESSAGE),
             HumanMessage(content=replanning_prompt)
         ])
         
@@ -2756,16 +2333,6 @@ Respond in JSON format:
         completed_tasks = [t for t in state["plan"] if t["status"] == "completed"]
         failed_tasks = [t for t in state["plan"] if t["status"] == "failed"]
         process_log = state.get("process_log", [])
-        
-        # Prepare task results for the report
-        task_results = []
-        for task in completed_tasks:
-            task_results.append({
-                "task_id": task["id"],
-                "description": task["description"],
-                "agent": task["assigned_agent"],
-                "result": task.get("result", "")
-            })
 
         # Per-cell-type omics runs write to omic_<cell type>/ subfolders (see
         # omic_analysis_tool); list their figures so the report embeds real files.
@@ -2775,293 +2342,30 @@ Respond in JSON format:
             for root, _, files in sorted(os.walk(os.path.join(session_dir, sub))):
                 omic_figures += [os.path.relpath(os.path.join(root, f), session_dir)
                                  for f in sorted(files) if f.endswith(".png")]
-        omic_figure_section = ""
-        if omic_figures:
-            omic_figure_section = (
-                "\n## Per-Cell-Type Omics Runs\n"
-                "The omics analysis ran once per cell type; each run's outputs are in its own "
-                "omic_<cell type>/ folder. Report Step 1 and Step 4 separately for each cell type, "
-                "then compare the cell types. Embed figures ONLY from this list (paths are relative "
-                "to the report), not the default paths below:\n"
-                + "\n".join(f"- {p}" for p in omic_figures) + "\n"
-            )
+        # The AD sex-stratified stage, if it was started, and its figure
+        sex_facts = await self._finish_ad_sex_stage(session_dir)
+        if sex_facts and not sex_facts.get("error"):
+            omic_figures.append(sex_facts["figure"])
+        omic_figure_section = prompts.omic_figures_section(omic_figures)
 
-        # Per-cohort facts come from the omics tool's result dict (shared_data), not from the
-        # agents' prose, so the report states them as computed
-        cohort_section = ""
+        # Per-cohort facts come from the omics tool's result dict (shared_data) and the cohort folders'
+        # tables, not from the agents' prose, so the report states them as computed
         omic_runs = state.get("shared_data", {}).get("omic_runs", [])
-        if omic_runs:
-            lines = []
-            for run in omic_runs:
-                name = run.get("cell_type") or run.get("disease")
-                if run.get("disease_cell_label"):
-                    name += f' (original label "{run["disease_cell_label"]}")'
-                if run.get("control_cell_type"):
-                    name += f" vs normal {run['control_cell_type']}"
-                lines.append(f"- {name} ({run.get('disease')}, {run.get('organ')}; "
-                             f"{run.get('num_samples')} metacells)")
-                if run.get("control_note"):
-                    lines.append(f"  - controls (state this in one sentence where the report presents "
-                                 f"this cohort): {run['control_note']}")
-                if run.get("error"):
-                    lines.append(f"  - analysis error: {run['error']}")
-            cohort_section = "\n## Omics Cohorts (computed by the omics tool)\n" + "\n".join(lines) + "\n"
-            # The Enrichr results themselves, so Step 4 reports computed terms
-            enrichment_lines = [f"- {run.get('cell_type') or run.get('disease')}:\n"
-                                + format_enrichment_terms(run.get("enrichment_top_terms"))
-                                for run in omic_runs]
-            cohort_section += (
-                "\n## Pathway Enrichment (computed by Enrichr on each cohort's significant up- and "
-                "down-regulated genes; adjusted p < 0.05, at most 5 terms per library)\n"
-                + "".join(enrichment_lines))
+        cohort_section = prompts.omic_cohorts_section(omic_runs)
+        volcano_figure_section = prompts.volcano_section(read_volcano_facts(session_dir, omic_runs))
+        sex_section = prompts.sex_stratified_section(sex_facts)
 
         # Failed and never-run tasks: the report must say this evidence is missing instead of filling
         # the corresponding section from model knowledge
-        missing_section = ""
         not_run = [t for t in state["plan"] if t["status"] in ("pending", "in_progress")]
-        if failed_tasks or not_run:
-            lines = [f"- {t['id']} ({t['assigned_agent']}): {t['description'][:150]} -- FAILED: "
-                     f"{str(t.get('error', ''))[:200]}" for t in failed_tasks]
-            lines += [f"- {t['id']} ({t['assigned_agent']}): {t['description'][:150]} -- NOT RUN"
-                      for t in not_run]
-            missing_section = (
-                "\n## Failed Tasks (no results)\n"
-                "These tasks produced no usable results. In the report, state for each one that this "
-                "evidence is missing and why. Do NOT write the corresponding section (e.g. knowledge-graph, "
-                "web or literature findings) from general knowledge as if the tool had returned it.\n"
-                + "\n".join(lines) + "\n"
-            )
+        missing_section = prompts.missing_tasks_section(failed_tasks, not_run)
 
-        reporting_prompt = f"""Generate a comprehensive research report for a graduate-level biomedical audience.
-
-## DATA PROVENANCE (DO NOT MISCHARACTERIZE)
-The omics results come from a COHORT of SINGLE-CELL RNA-seq (scRNA-seq) data
-drawn from OmniCellTOSG. Samples in the differential expression analysis are
-METACELLS (SEACells aggregates of about 200 cells of one cell type from one
-source file), not individual cells, donors or bulk RNA-seq libraries. Describe
-the analysis as single-cell at metacell level throughout the report, and give
-sample counts as metacells. Inspect the `data_type`, `sample_unit` and
-`label_column` fields of the omics tool result to confirm.
-
-## Research Question:
-{state['query']}
-
-## Task Results:
-{json.dumps(task_results, indent=2, default=str)}
-{cohort_section}{missing_section}{omic_figure_section}
----
-
-## REPORT STRUCTURE (Follow this order):
-
-### Step 1: scRNA-seq Cohort Analysis Summary
-- State the data type explicitly as single-cell RNA-seq (scRNA-seq) cohort
-- Report the label column used (e.g., "disease" → disease vs normal cells;
-  "gender" → female vs male cells)
-- Report sample sizes for each group (metacells per group)
-- Genes listed as `qc_highest_mean_expression_genes` only confirm the cell type;
-  do not present them as markers, discriminators or disease-related genes
-- Number of DEGs identified (upregulated/downregulated)
-- **Top DEGs Table** (ranked by p-value/FDR): Show top 10-15 genes with:
-  | Rank | Gene | log2FC | FDR | Direction |
-- Note: Full gene list saved to differential_expression/ folder
-- **Embed volcano plot** if available using: ![Volcano Plot](volcano_plots/volcano_plot.png)
-
-### Step 2: Knowledge Graph Analysis  
-- First-neighbor nodes of top DEGs from knowledge graph
-- Categorize neighbors: Drugs, Pathways, GO Terms, Diseases
-- Highlight potential drug targets and pathway connections
-
-### Step 3: Literature-Validated Targets
-- Targets found in both DEGs AND literature
-- **Intersection Table**: Genes supported by both omics and literature
-- For each validated target: brief literature summary with citations
-
-### Step 4: Pathway Enrichment Analysis
-- For each cell type and direction, report the enriched terms listed under
-  "Pathway Enrichment (computed by Enrichr)" above, with their adjusted p-values.
-  These are the only enrichment results; do not add terms that are not listed.
-- Where a direction or library has no term with adjusted p < 0.05, say so.
-- Never present the known function of a single gene as an enriched pathway.
-- **Embed pathway plots** if available:
-  - ![KEGG Dotplot](plots/kegg_dotplot.png)
-  - ![Pathway Combined](plots/pathway_combined_plot.png)
-- Discuss biological significance of enriched pathways
-
-### Step 5: Gene-Anchored Mechanistic Hypotheses (REQUIRED FORMAT)
-
-Generate 3-5 ranked hypotheses. **EACH hypothesis MUST include**:
-
-**5.1 Hypothesis Structure (for each)**
-| Field | Required Content |
-|-------|------------------|
-| **Rank & Title** | e.g., "Rank 1: BDP1-Driven Translational Reprogramming" |
-| **Gene Anchor(s)** | At least 1 gene symbol (e.g., BDP1, COX7C, FKBP1A) |
-| **Pathway/Module** | Named pathway (e.g., RNA Pol III transcription, oxidative phosphorylation, mTOR signaling) |
-| **Mechanistic Chain** | Gene → Pathway dysregulation → Intermediate biology → Phenotype |
-| **Total Score** | X/100 using rubric below |
-
-**5.2 Scoring Rubric (compute for each hypothesis)**
-- **Fit-to-Evidence (0-30)**: How well does it explain the omics findings (DEGs, enrichment)?
-- **Mechanistic Plausibility (0-20)**: Biological coherence with known pathways
-- **Testability (0-15)**: Clear predictions; accessible validation methods
-- **Novelty (0-10)**: Beyond generic findings; what's NEW vs. literature?
-- **Clinical/Research Impact (0-10)**: Would this change treatment strategy or research direction?
-- **Parsimony (0-5)**: Explains more with fewer assumptions
-- **Low Confounding Risk (0-10)**: Start at 10, subtract for major confounders
-
-**5.3 For Each Hypothesis, Provide**:
-1. **Mechanism** (2-4 sentences, causal chain style)
-2. **Predictions** (3-5 falsifiable predictions including at least one omics signature)
-3. **Validation Plan**:
-   - *Computational*: DE signature scoring, pathway enrichment, network analysis
-   - *In vitro*: CRISPR knockdown/activation, reporter assays, drug screens
-   - *Ex vivo*: Patient organoids, tissue explants
-   - *In vivo*: Xenografts, genetic mouse models
-4. **Supporting Evidence**: Cite specific findings from our analysis AND mined literature
-5. **Contradicting Evidence / Gaps**: What challenges this hypothesis?
-6. **Novelty Statement**: 
-   - What is ALREADY KNOWN (cite literature)
-   - What GAP exists (what papers don't connect)
-   - What NEW LINK you propose
-   - Why it's ACTIONABLE (new target, biomarker, stratification)
-
-**5.4 Critical Assessment**
-- **Key Assumptions**: What must be true for each hypothesis? Which are untested?
-- **Knowledge Gaps**: What additional data would strengthen conclusions?
-- **Limitations**: Sample size, cell heterogeneity, batch effects, etc.
-- **Confounders**: Stromal contamination, treatment history, cohort bias
-
-**5.5 Minimal Experiment Set (≤3 experiments)**
-For EACH top hypothesis, propose up to 3 validation experiments in this format:
-
-| Experiment | Readout (Quantitative) | Controls | Support Criteria | Refute Criteria |
-|------------|------------------------|----------|------------------|-----------------|
-| e.g., siRNA knockdown of BDP1 in iPSC-neurons | qPCR: Pol III targets (5S rRNA, tRNAs); Western: BDP1, p-tau | Scrambled siRNA, untreated | >50% reduction in Pol III targets AND >30% reduction in p-tau | <20% change in either metric |
-
-Include:
-- **Primary readout**: Quantitative metric (fold-change, %, IC50, etc.)
-- **Positive control**: Known modulator or reference condition
-- **Negative control**: Vehicle, scrambled, or isotype
-- **Clear decision criteria**: Specific thresholds for "supports" vs "refutes"
-
-### Step 6: Conclusions
-- Key actionable findings (ranked by confidence and impact)
-- Immediate next steps for experimental validation
-- References (with DOI/PMID)
-
-## KEY REQUIREMENTS:
-- Use tables for gene lists (keep them concise)
-- EMBED plots using markdown: ![Title](relative_path.png)
-- Emphasize INTERSECTION of evidence sources
-- Generate testable hypotheses with mechanism descriptions
-- All citations must include DOI or PMID
-- **IMPORTANT**: If no evidence exists for a claim, explicitly state "No direct evidence found" - do NOT fabricate or extrapolate unsupported claims
-
-## DRUG-TARGET NETWORK FIGURE (REQUIRED)
-Near the end of the report — after the hypotheses section, before the validation
-experiments — insert ONE fenced code block describing a small drug-target
-network that visualises the top DEGs and any candidate therapeutics you have
-literature evidence for. The block must use the exact fence
-``` ```graph-spec``` ``` and contain a JSON object with the schema below.
-A renderer will replace the block with an actual PNG figure when the report
-is saved.
-
-Schema:
-
-```graph-spec
-{{
-  "title": "<short title; will be used as alt-text and caption>",
-  "subtitle": "<optional one-line context>",
-  "filename_hint": "<lowercase_snake_case_id>",
-  "nodes": [
-    {{"id": "GENE_SYMBOL", "type": "gene", "weight": 0.0-1.0, "role": "hub|regular"}},
-    {{"id": "DRUG_NAME",   "type": "drug", "status": "approved|investigational|preclinical|unknown"}}
-  ],
-  "edges": [
-    {{"source": "GENE_A", "target": "GENE_B", "type": "gene-gene", "weight": 0.0-1.0}},
-    {{"source": "GENE_A", "target": "DRUG_X", "type": "target-drug", "evidence": "PMID:12345"}}
-  ]
-}}
-```
-
-Guidelines — favour DENSITY over conservatism:
-
-- **Include EVERY gene** that appears in any of the task results above
-  (DEGs from omic mining, knowledge-graph hits, pathway-enrichment hits,
-  literature-validated targets, scientist-synthesis recommendations).
-  Do NOT truncate to a "top-N" — include every gene you can identify
-  from the prior task context. Mark the few highest-FDR / highest-impact
-  ones as `"role": "hub"`.
-- **Include EVERY drug** that was retrieved at any point — KG neighbour
-  drugs, drugs mentioned in PubMed papers, drugs from the Google search,
-  drugs suggested by the scientist agents. Use the real evidence PMID/DOI
-  for `evidence`; if multiple sources support the same target-drug pair,
-  pick the most specific PMID/DOI rather than dropping the edge.
-- **Include EVERY interaction** you can recall from the prior task
-  context, not just a sample. Sources you must mine for edges:
-    * Knowledge-graph neighbours from `BioMarkerKGAgent` — every drug,
-      pathway, GO term, or disease the KG returned as a first-neighbour
-      of a DEG.
-    * Pathway co-membership from your KEGG / Reactome / GO enrichment
-      results — every gene pair that appears together in an enriched
-      term should produce a gene-gene edge (re-use the `Genes` column
-      of the enrichment CSVs you can see in the task results).
-    * Co-mention in a single retrieved paper as interacting / co-regulated.
-    * Well-established protein complexes or signalling cascades that
-      were named in the report (OXPHOS, ribosomal subunit, IL-1 family,
-      RAS/MAPK cascade, …).
-- An EDGE you can justify from prior context is ALWAYS better than no
-  edge — when in doubt, include it and set `evidence` to the source
-  ("KEGG:hsa00190", "PrimeKG", "PMID:nnn"). The renderer can handle
-  dense graphs; sparseness is the bigger readability problem.
-- Do NOT invent novel interactions out of thin air. The rule is
-  "include if I retrieved evidence", not "include any gene-pair that
-  sounds biologically reasonable".
-- Use the exact gene symbols from the DE results so the figure agrees
-  with the tables above it. **Drop any orphan node** (no edges at all)
-  before emitting the spec — orphan nodes only clutter the figure.
-- It is fine — and encouraged — to emit 30, 50, or 100 nodes if that
-  reflects what you actually pulled from prior task results. Do NOT
-  cap the size of the network. The figure renderer is sized adaptively.
-- Do NOT include this block if you have fewer than 3 drug-evidence pairs;
-  omit silently rather than fabricate.
-"""
+        reporting_prompt = prompts.reporter_prompt(state['query'], completed_tasks, cohort_section,
+                                                   missing_section, omic_figure_section,
+                                                   volcano_figure_section, sex_section)
 
         response, cut_off = await stream_long_reply(self.lead_llm, [
-            SystemMessage(content="""You are an expert biomedical research synthesizer specializing in gene-pathway-anchored hypothesis generation.
-
-**Core Synthesis Capabilities:**
-1. Summarize omics findings with statistics (samples, DEG counts, effect sizes)
-2. Show ranked gene tables (top 10-15, note full list in files)
-3. EMBED plots using markdown syntax: ![Title](relative_path.png)
-   - Volcano plots: ![Volcano Plot](volcano_plots/volcano_plot.png)
-   - KEGG plots: ![KEGG Dotplot](plots/kegg_dotplot.png)
-   - Enrichment plots: ![Enrichment](enrichment_results/enrichment_plots/filename.png)
-
-**Advanced Hypothesis Framework (MedHypoRank-GenePath):**
-- Generate 3-5 gene-pathway-anchored hypotheses per report
-- Each hypothesis MUST: anchor to specific Gene(s)→Pathway(s)→Phenotype chain
-- Score each hypothesis (0-100) using subscores
-- Distinguish: 1=confirmatory (existing literature), 2=incremental extension, 3=novel discovery
-- For novel hypotheses: justify what makes them NEW vs existing literature
-
-**Minimal Experiment Design (REQUIRED for each hypothesis):**
-- Propose ≤3 experiments with: quantitative readouts, proper controls, clear support/refute criteria
-- Example format: "If [intervention], expect [measurable outcome] in [timeframe]. Support: >X% change. Refute: <Y% change."
-
-**Evidence Standards:**
-- ONLY make claims supported by the data or literature provided
-- If no evidence exists for a connection, explicitly state: "No direct evidence found"
-- Do NOT fabricate, hallucinate, or extrapolate unsupported claims
-- Distinguish between "supported by data", "suggested by literature", and "speculative"
-
-**Scoring Rubric:**
-- 0-30: Weak support, speculative
-- 31-60: Moderate support, some mechanistic basis
-- 61-80: Strong support, clear mechanism, testable
-- 81-100: Exceptional, multiple converging evidence lines
-
-Keep tables concise. Prioritize actionable, testable hypotheses over confirmatory observations."""),
+            SystemMessage(content=prompts.REPORTER_SYSTEM_MESSAGE),
             HumanMessage(content=reporting_prompt)
         ], "report")
 
@@ -3217,7 +2521,7 @@ Keep tables concise. Prioritize actionable, testable hypotheses over confirmator
                     appendix_parts.append(f"| {i} | {gene.get('gene_name')} | {log2fc} | {fdr} | {direction} |\n")
                 appendix_parts.append("\n")
                 appendix_parts.append(f"### Enriched Terms (Enrichr, adjusted p < 0.05): {name}\n\n")
-                appendix_parts.append(format_enrichment_terms(run.get("enrichment_top_terms")) + "\n")
+                appendix_parts.append(prompts.format_enrichment_terms(run.get("enrichment_top_terms")) + "\n")
 
             # Disease and cell type
             if shared_data.get("disease"):
@@ -3369,6 +2673,13 @@ Keep tables concise. Prioritize actionable, testable hypotheses over confirmator
                     if is_table_row:
                         for raw, display in agent_display_names.items():
                             stripped = stripped.replace(raw, display)
+                        # A "|" inside inline math, as in $|\log_2\text{FC}|$, would end the table cell
+                        # and leave an unmatched "$". Math is matched by pandoc's rule (no space inside
+                        # either "$", no digit after the closing one), so currency such as "| $5M | $10M |"
+                        # is left alone; \vert{} (not "\vert ") keeps a non-space before the closing "$"
+                        stripped = re.sub(r"\$(?=[^\s$])[^$\n]*?(?<=[^\s$])\$(?!\d)",
+                                          lambda math: re.sub(r"(?<!\\)\|", r"\\vert{}", math.group(0)),
+                                          stripped)
                         padded_line = re.sub(r"\|([^|])", r"|  \1", stripped)
                         padded_line = re.sub(r"([^|])\|", r"\1  |", padded_line)
                         line = padded_line + "\n"
@@ -3709,8 +3020,10 @@ query: {query}
 
             # Compile to PDF
             pdf_path = self._compile_pdf(report_path)
-            if pdf_path:
+            if pdf_path and pdf_path.endswith(".pdf"):
                 print(f"✅ Report available as both MD and PDF")
+            elif pdf_path:
+                print(f"⚠️ No PDF: report available as MD and HTML")
 
             return report_path
             
@@ -3736,51 +3049,11 @@ query: {query}
         print("\n📝 REPORT REVISION PHASE (feedback-driven)")
         print("=" * 60)
 
-        revision_prompt = f"""You are given an existing biomedical research report and user feedback.
-Your job is to **edit the report according to the feedback** while preserving the overall structure, data, citations, and scientific accuracy.
-
-## RULES
-1. Only modify sections that the feedback explicitly asks to change.
-2. Do NOT remove data, tables, or citations unless the feedback asks for it.
-3. Do NOT fabricate new data or citations that were not in the original report.
-4. Keep the same section numbering / heading hierarchy.
-5. If the feedback asks for additions that require new analysis, note them as
-   "⚠️ This addition would require re-running the analysis pipeline." and leave
-   a placeholder — do NOT hallucinate results.
-6. Return the COMPLETE revised report in Markdown (not just the diff).
-7. **PRESERVE the drug-target network figure.** If the original report
-   contains either an embedded image ``![…](network_plots/…)`` or a
-   ```graph-spec``` fenced JSON block, keep an equivalent block in the
-   revised report so the renderer can produce a figure for the revised
-   PDF too. If the original embedded an image and you want the figure
-   regenerated (e.g. to add genes the reviewer suggested), emit a fresh
-   ```graph-spec``` block matching the schema described at the end of
-   the original report — keep the same `filename_hint` value so the
-   image filename is stable. Do NOT silently drop the network figure.
-
----
-
-## Original Report
-{original_report}
-
----
-
-## User Feedback / Revision Instructions
-{feedback}
-
----
-
-Please return the **full revised report** in Markdown.
-"""
+        revision_prompt = prompts.report_revision_prompt(original_report, feedback)
 
         with usage_label("revision"):
             response, cut_off = await stream_long_reply(self.lead_llm, [
-                SystemMessage(content=(
-                    "You are a meticulous scientific editor. You revise biomedical "
-                    "research reports based on reviewer feedback. Preserve all existing "
-                    "data, citations, and structure unless the feedback explicitly asks "
-                    "for changes. Return the complete revised markdown report."
-                )),
+                SystemMessage(content=prompts.REPORT_REVISION_SYSTEM_MESSAGE),
                 HumanMessage(content=revision_prompt),
             ], "revised report")
         self._save_usage_log(finish=False)
@@ -3847,8 +3120,10 @@ revision_feedback: |
             # Compile to PDF (reuses existing _compile_pdf which derives the
             # .pdf path from the .md path, so it will be report_revised_*.pdf)
             pdf_path = self._compile_pdf(report_path)
-            if pdf_path:
+            if pdf_path and pdf_path.endswith(".pdf"):
                 print(f"✅ Revised report available as both MD and PDF")
+            elif pdf_path:
+                print(f"⚠️ No PDF: revised report available as MD and HTML")
 
             return report_path
 

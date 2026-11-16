@@ -143,8 +143,9 @@ def test_refused_task_fails_without_a_retry_and_carries_the_options(monkeypatch,
                 "tool_outputs": [{"tool": "omic_analysis_tool", "args": {}, "output": refusal}]}
 
     fake = SimpleNamespace(sub_agents={"OmicMiningAgent": SimpleNamespace(execute=execute)},
-                           usage_tracker=SimpleNamespace(record_task=lambda *args: None))
+                           usage_tracker=SimpleNamespace(record_task=lambda *args: None), _ad_sex_stage=None)
     fake._extract_structured_data = functools.partial(Agent._extract_structured_data, fake)
+    fake._start_ad_sex_stage = functools.partial(Agent._start_ad_sex_stage, fake)
     task = {"id": "task_1", "description": "Differential expression for AD", "assigned_agent": "OmicMiningAgent",
             "status": "pending", "result": None, "error": None, "attempts": 0}
     state = _state(task)

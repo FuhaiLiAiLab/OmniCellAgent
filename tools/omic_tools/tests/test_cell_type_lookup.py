@@ -222,7 +222,9 @@ def test_lookup_is_no_agent_tool_and_its_text_has_no_donor_wording():
     Reads the agent's source text, as test_cohort_diagnostics_never_reach_agents_or_the_report does."""
     with open(os.path.join(REPO_ROOT, "agent", "langgraph_agent.py")) as handle:
         source = handle.read()
-    assert "cell_type_lookup_tool" not in source and "tools=[omic_analysis_tool]" in source
+    with open(os.path.join(REPO_ROOT, "agent", "prompt.py")) as handle:
+        prompt_source = handle.read()
+    assert "cell_type_lookup_tool" not in source + prompt_source and "tools=[omic_analysis_tool]" in source
     texts = [format_cell_types(available_cell_types(_metadata(), disease, "brain", keep_unknown_donor=keep,
                                                     min_metacells=minimum), lineage={})
              for disease in ("AD", "A D", "nothing like it") for keep in (False, True) for minimum in (1, 10)]

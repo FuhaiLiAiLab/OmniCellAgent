@@ -609,6 +609,9 @@ def test_cohort_diagnostics_never_reach_agents_or_the_report():
     assert ".pop(" in tool_source, "omic_analysis_tool must strip the diagnostics from its result"
 
     rest = source.replace(tool_source, "")
+    # The agent's prompts (hand-off, reporter prompt) live in agent/prompt.py
+    with open(os.path.join(REPO_ROOT, "agent", "prompt.py")) as handle:
+        rest += handle.read()
     for term in ("cohort_diagnostics", "cohort_verdict", "failed_checks", "caution_checks",
                  "Cohort Diagnostics"):
         assert term not in rest, f"{term!r} is still read outside omic_analysis_tool"

@@ -75,6 +75,37 @@ def test_python_de_uses_r_result_and_typed_subsets(frames, tmp_path, fdr):
         assert subsets[name].empty if fdr == 0 else not subsets[name].empty
 
 
+@pytest.mark.parametrize("name", ["Alzheimer's Disease", "Alzheimer's disease", "Alzheimer disease",
+                                  " alzheimer’s disease "])
+def test_alzheimer_volcano_uses_the_curated_label_list(name):
+    path = analysis._volcano_label_genes(name)
+    assert path.name == "ad_label_genes.tsv" and path.is_file()
+
+
+@pytest.mark.parametrize("name", ["lung adenocarcinoma", "pancreatic ductal adenocarcinoma",
+                                  "Alzheimer's Disease_by_gender", "comparison"])
+def test_other_volcanoes_have_no_label_list(name):
+    assert analysis._volcano_label_genes(name) is None
+
+
+@pytest.mark.parametrize("name,has_list", [("Alzheimer's Disease", True), ("lung adenocarcinoma", False)])
+def test_analysis_passes_the_disease_label_list_to_the_plots(frames, tmp_path, monkeypatch, name, has_list):
+    ref, alt = frames
+    seen = {}
+    def plots(*args, **kwargs):
+        seen.update(kwargs)
+        return {"status": "success", "files": []}
+    monkeypatch.setattr(analysis, "enrichr_analysis", lambda *a, **k: {})
+    monkeypatch.setattr(analysis, "render_analysis_plots", plots)
+    analysis.omic_analysis(
+        name, {"normal_omic_feature": ref.iloc[:, 1:].to_numpy().T,
+               "disease_omic_feature": alt.iloc[:, 1:].to_numpy().T},
+        enable_plotting=True, session_dir=str(tmp_path), gene_names=ref.Name.tolist(),
+        ref_label="Normal", alt_label="Patient", r_timeout=30,
+    )
+    assert (seen["label_genes"] is not None) == has_list
+
+
 def test_analysis_feeds_real_r_genes_to_existing_enrichment_without_plots(frames, tmp_path, monkeypatch):
     ref, alt = frames
     calls = {}

@@ -34,6 +34,27 @@ def test_plot_bridge_forwards_existing_input_paths_and_scale(tmp_path, monkeypat
     assert result["status"] == "success"
 
 
+@pytest.mark.parametrize("label_genes", [None, "list.tsv"])
+def test_plot_bridge_passes_the_label_list_only_when_given(tmp_path, monkeypatch, label_genes):
+    import r_plotting
+    calls = []
+    def renderer(script, args, **kwargs):
+        calls.append(args)
+        out = tmp_path / "casestudy_R"
+        out.mkdir()
+        artifact = out / "plot.png"
+        artifact.write_bytes(b"current plot")
+        (out / "plot_manifest.json").write_text(json.dumps(
+            {"status": "success", "files": [str(artifact)]}))
+    monkeypatch.setattr(r_plotting, "run_r_script", renderer)
+    r_plotting.render_analysis_plots("run.R", tmp_path, ref_label="normal", alt_label="AD",
+                                     label_genes=label_genes)
+    if label_genes is None:
+        assert "--label-genes" not in calls[0]
+    else:
+        assert calls[0][calls[0].index("--label-genes") + 1] == label_genes
+
+
 def test_silent_r_run_cannot_reuse_old_plot_manifest(tmp_path, monkeypatch):
     import r_plotting
     out = tmp_path / "casestudy_R"

@@ -62,8 +62,14 @@ def test_de_stage_matches_existing_r_and_python_contract(cohort):
     old = pd.read_csv(cohort / "original/DE_results_table.csv").set_index("Gene").sort_index()
     new = pd.read_csv(cohort / "result/DE_results_table.csv").set_index("Gene").sort_index()
     assert new.index.equals(old.index)
-    for col in ["logFC", "P.Value", "adj.P.Val"]:
-        np.testing.assert_allclose(new[col], old[col], rtol=1e-8, atol=0)
+    # limma's estimate is kept as logFC_limma; the reported logFC is log2(mean_alt / mean_ref)
+    for col, old_col in [("logFC_limma", "logFC"), ("P.Value", "P.Value"), ("adj.P.Val", "adj.P.Val")]:
+        np.testing.assert_allclose(new[col], old[old_col], rtol=1e-8, atol=0)
+    ref = pd.read_csv(cohort / "reference.csv").set_index("Name").loc[new.index]
+    alt = pd.read_csv(cohort / "alternate.csv").set_index("Name").loc[new.index]
+    np.testing.assert_allclose(new["mean_ref"], ref.mean(axis=1), rtol=1e-12, atol=0)
+    np.testing.assert_allclose(new["mean_alt"], alt.mean(axis=1), rtol=1e-12, atol=0)
+    np.testing.assert_allclose(new["logFC"], np.log2(alt.mean(axis=1) / ref.mean(axis=1)), rtol=1e-12, atol=0)
     main = read_main(cohort)
     assert main["Name"].tolist() == [f"G{i}" for i in range(1, 40)]
     assert main["is_significant"].dtype == bool
@@ -187,6 +193,27 @@ def test_already_log2_input_is_not_transformed_twice(cohort):
     logged = read_main(cohort).set_index("Name").sort_index()
     for column in ["log2_fold_change", "effect_size", "p_value", "FDR"]:
         np.testing.assert_allclose(logged[column], linear[column], rtol=1e-8, atol=0)
+
+
+def test_zero_group_mean_gives_infinite_fold_change(cohort):
+    """log2(mean_alt / mean_ref) is +Inf when the reference mean is 0; limma still tests the gene."""
+    path = cohort / "reference.csv"
+    frame = pd.read_csv(path)
+    values = frame.columns[1:]
+    frame.loc[frame["Name"] == "G1", values] = 0.0
+    frame[values] = frame[values] * 10000 / frame[values].sum(axis=0)  # keep CP10K column sums
+    frame.to_csv(path, index=False)
+    result = run_de(cohort)
+    assert result.returncode == 0, result.stderr
+    assert "1 genes +-Inf (a group mean of 0)" in result.stderr
+    native = pd.read_csv(cohort / "result/DE_results_table.csv").set_index("Gene")
+    assert native.loc["G1", "logFC"] == np.inf and np.isfinite(native.loc["G1", "logFC_limma"])
+    import sys
+    sys.path.insert(0, str(OMIC))
+    from de_results_io import read_de_results
+    main = read_de_results(cohort / "differential_expression" / FILES[0]).set_index("Name")
+    assert main.loc["G1", "log2_fold_change"] == np.inf and main.loc["G1", "abs_log2_fc"] == np.inf
+    assert np.isfinite(main.drop(index="G1")["log2_fold_change"]).all()
 
 
 def test_source_does_not_run_cli():

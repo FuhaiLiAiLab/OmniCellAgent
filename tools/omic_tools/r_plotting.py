@@ -55,7 +55,8 @@ def publish_plot_files(files, directory_map):
 
 
 def render_analysis_plots(r_script, session_dir, *, ref_label, alt_label,
-                          ref_csv=None, alt_csv=None, input_scale="linear_cp10k", timeout=3600):
+                          ref_csv=None, alt_csv=None, input_scale="linear_cp10k", timeout=3600,
+                          label_genes=None):
     session = Path(session_dir).resolve()
     out = session / "casestudy_R"
     volcano = session / "volcano_plots"
@@ -65,7 +66,7 @@ def render_analysis_plots(r_script, session_dir, *, ref_label, alt_label,
                  "--state-file", str(out / "analysis_state.rds"),
                  "--volcano-dir", str(volcano), "--ref-label", ref_label,
                  "--alt-label", alt_label, "--input-scale", input_scale]
-    for option, value in (("--ref-csv", ref_csv), ("--alt-csv", alt_csv)):
+    for option, value in (("--ref-csv", ref_csv), ("--alt-csv", alt_csv), ("--label-genes", label_genes)):
         if value is not None:
             args.extend([option, str(value)])
     run_r_script(str(r_script), args, timeout=timeout)

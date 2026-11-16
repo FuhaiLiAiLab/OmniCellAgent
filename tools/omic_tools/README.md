@@ -128,6 +128,82 @@ can confirm the requested values exist in the dataset vocabulary, plus
 `donor_sampling.json` for the per-group metacell and donor counts. See the two
 sections at the top of this file.
 
+## Volcano plot
+
+`run_casestudy.R` draws the volcano of every cohort, on its own and as panel A of
+`DE_results_figure_ABCD`. A gene is colored if FDR < 0.05, and the sign of its
+fold change sets the direction. There is no fold-change cutoff: the former
+|log2FC| >= 1 cutoff, applied on the log2(CP10K + 1) scale, left the AD microglia
+cohort with no colored gene.
+
+The x axis, and the `logFC` column of `DE_results_table.csv` and
+`log2_fold_change` of the DE tables, is log2(mean disease / mean normal): the
+ratio of the two groups' mean linear CP10K, with no pseudocount and no covariate
+adjustment. It is ±Inf when a gene's mean is 0 in one group; such genes stay in the
+tables and the up/down counts. The axis range is set by the 10th most extreme
+finite value on each side: genes beyond it, and the ±Inf genes, are drawn at that
+edge as triangles, and the caption counts them (applied with at least 200 finite
+genes). The tables keep the true value; the panel CSVs also give `logFC_plotted`. The test (t, P.Value, adj.P.Val) is unchanged: limma on log2(CP10K + 1)
+with the chrY score and dataset as covariates. Its estimate, the adjusted
+difference in mean log2(CP10K + 1), is the `logFC_limma` column. The two can
+disagree in sign for a few genes (11 of 5,175 FDR < 0.05 genes in AD microglia,
+e.g. USP9Y, where the unadjusted ratio reflects the cohort's sex imbalance).
+
+Up to 20 genes are labeled, the 10 most significant per direction. If one
+direction has fewer than 10, the other fills the free slots. Which genes can be
+labeled depends on the run:
+
+- **Alzheimer's disease vs normal:** only genes in `ad_label_genes.tsv`, which
+  are listed by at least two of GWAS Catalog, KEGG hsa05010, DisGeNET and Jensen
+  DISEASES (Enrichr libraries). The disease name is matched as in sampling, so
+  "Alzheimer's Disease" and "Alzheimer disease" both count.
+- **Every other run,** including other diseases and `label="gender"`: any
+  colored gene.
+
+To give another disease a list, add it to `VOLCANO_LABEL_GENES` in
+`omic_analysis_components.py`.
+
+Colored is not the same as reliably changed. The metacell FDR is not calibrated:
+when AD and normal labels were shuffled among persons, each fold of AD microglia
+still gave 1,469-6,502 genes at FDR < 0.05
+(`webapp/sessions/AD_20261030_v3_study_split/`).
+
+## Sex-stratified figure (AD)
+
+`run_ad_sex_stratified.py` draws the female-vs-male scatter of the disease effect
+for the three AD case-study cell types. The three sex models took 17, 27 and 39
+minutes, so it is a stage of its own, outside the omic workflow. The agent
+(`agent/langgraph_agent.py`) starts it in a background thread once a session's three
+AD cohorts are done, while the other tasks run; the reporter waits for it, then
+embeds the figure and interprets the numbers from `summary.json`, the category
+table and the interaction table (without the donor fields). It can also be run
+on its own:
+
+```bash
+scripts/r_env.sh <python> tools/omic_tools/run_ad_sex_stratified.py <output_root>
+```
+
+`<output_root>` can be a finished agent session: a cohort folder that already
+holds the model's inputs is reused, and any other cohort runs through the workflow
+first. Results go to `<output_root>/sex_stratified/`:
+
+- `<cell type>/merged_de.csv`, `sex_disease_interaction.csv` and `summary.json`
+  from `sex_stratified_de.R`, which fits one limma model per cohort:
+  `~ 0 + group + dataset`, where group is status x sex, with donor as a random block;
+- `<cell type>/merged_de_categories.csv` and `foursector_scatter_AD.{png,pdf}` from
+  `plot_sex_stratified_scatter.py`.
+
+A gene is colored in a sex if FDR < 0.05 and |log2FC| >= `LFC_THRESHOLD`. That
+constant and the axis range, `AXIS_LIMIT`, are at the top of the driver.
+
+"Female-specific" and "male-specific" are not tested sex differences. They mean
+the gene passed both cutoffs in one sex and not in the other. The test of a sex
+difference is `interaction_FDR` in `merged_de.csv`, and it has not been checked
+against a null. `tools/omic_tool_refactor/README.md` gives the counts.
+
+`disease_sex_de_analysis.py` and `plot_FC_4quadrant_scatter.py` are the older
+per-cell version, which reads a separate data root. They are not used here.
+
 ## Architecture
 
 ### Memory-Efficient Design
@@ -146,6 +222,9 @@ The system uses **on-demand loading** instead of pre-loading all matrices:
 
 - `omic_fetch_analysis_workflow.py` - Entry point for the metacell-level workflow
 - `omic_analysis_components.py` - Differential expression, volcano plots, enrichment
+- `ad_label_genes.tsv` - Alzheimer's disease genes the AD volcano may label
+- `run_ad_sex_stratified.py` - Stage for the AD sex-stratified figure (the agent runs it for the AD case study)
+- `sex_stratified_de.R`, `plot_sex_stratified_scatter.py` - Its sex model and figure
 - `donor_sampling.py` - Known-donor disease/control metacell selection
 - `celltosg_runtime_adapter.py` - HGNC protein-coding selection and a writable CellTOSG root
 - `query_value_lists.py` - Per-session disease and cell-type vocabularies

@@ -19,8 +19,8 @@ ggsave <- function(filename, plot, ...) {
     stopifnot(length(layers) == 1L)
     observed$a <- built$data[[layers]]
     annotations <- unlist(lapply(built$data, function(layer) layer$label))
-    stopifnot(any(grepl("Up (logFC >=", annotations, fixed = TRUE)),
-              any(grepl("Down (logFC <=", annotations, fixed = TRUE)))
+    stopifnot(any(grepl("Up (FDR <", annotations, fixed = TRUE)),
+              any(grepl("Down (FDR <", annotations, fixed = TRUE)))
   }
   if (endsWith(filename, "_PCA_panel.png")) {
     main <- get("p_main", envir = parent.frame())
@@ -61,15 +61,18 @@ b <- read.csv(file.path(config$out_dir, "DE_results_panel_B_corrgram_genes.csv")
 native <- state$native
 selected <- head(native$Gene[order(native$adj.P.Val)], 20)
 ranked <- native[order(native$adj.P.Val, native$Gene), , drop = FALSE]
-eligible_up <- ranked$Gene[ranked$adj.P.Val < .05 & ranked$logFC >= 1]
-eligible_down <- ranked$Gene[ranked$adj.P.Val < .05 & ranked$logFC <= -1]
-expected_up_n <- min(length(eligible_up), max(10L, 15L - length(eligible_down)))
-expected_down_n <- min(length(eligible_down), 15L - expected_up_n)
+if (!is.null(config$label_genes)) {
+  ranked <- ranked[ranked$Gene %in% read.delim(config$label_genes)$gene, , drop = FALSE]
+}
+eligible_up <- ranked$Gene[ranked$adj.P.Val < .05 & ranked$logFC > 0]
+eligible_down <- ranked$Gene[ranked$adj.P.Val < .05 & ranked$logFC < 0]
+expected_up_n <- min(length(eligible_up), max(10L, 20L - length(eligible_down)))
+expected_down_n <- min(length(eligible_down), 20L - expected_up_n)
 expected_a <- c(head(eligible_up, expected_up_n), head(eligible_down, expected_down_n))
 stopifnot(!is.null(observed$a), length(observed$b) >= 2L,
           identical(as.character(observed$a$label), as.character(a$gene_symbol)),
           identical(as.character(a$gene_symbol), as.character(expected_a)),
-          nrow(a) <= 15L, all(a$is_significant), !any(a$status == "NS"),
+          nrow(a) <= 20L, all(a$is_significant), !any(a$status == "NS"),
           identical(observed$pca_alpha, 0.25),
           identical(a$label_rank, seq_len(nrow(a))),
           identical(b$display_order, seq_len(nrow(b))),
@@ -85,13 +88,14 @@ for (panel in c("A", "B")) {
     stopifnot(isTRUE(all.equal(csv[[column]], rows[[column]], tolerance = 1e-12)))
     errors[[column]] <- max(abs(csv[[column]] - rows[[column]]))
   }
-  expected_status <- ifelse(rows$adj.P.Val < .05 & rows$logFC >= 1, "Up",
-                     ifelse(rows$adj.P.Val < .05 & rows$logFC <= -1, "Down", "NS"))
+  expected_status <- ifelse(rows$adj.P.Val < .05 & rows$logFC > 0, "Up",
+                     ifelse(rows$adj.P.Val < .05 & rows$logFC < 0, "Down", "NS"))
   stopifnot(identical(csv$status, expected_status),
-            identical(csv$is_significant, rows$adj.P.Val < .05 & abs(rows$logFC) >= 1))
+            identical(csv$is_significant, rows$adj.P.Val < .05 & rows$logFC != 0))
   max_errors[[panel]] <- errors
 }
-stopifnot(isTRUE(all.equal(observed$a$x, a$logFC, tolerance = 1e-12)),
+# x_orig: the gene's own position; the label layer's x carries its outward nudge
+stopifnot(isTRUE(all.equal(observed$a$x_orig, a$logFC_plotted, tolerance = 1e-12)),
           isTRUE(all.equal(observed$a$y,
             -log10(pmax(a$adj.P.Val, .Machine$double.xmin)), tolerance = 1e-12)))
 for (draw in observed$b) {

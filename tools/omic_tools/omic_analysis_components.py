@@ -15,18 +15,23 @@ if __package__:
     from .subprocess_r import run_r_script
     from .de_results_io import DE_RESULT_DTYPES, read_de_results
     from .r_plotting import render_analysis_plots
+    from .donor_sampling import disease_key
     from .enrichr_client import (EnrichrError, fetch_enrichment, read_enrichment_results,
                                  write_status, record_enrichment_failure, archive_enrichment_plots)
 else:
     from subprocess_r import run_r_script
     from de_results_io import DE_RESULT_DTYPES, read_de_results
     from r_plotting import render_analysis_plots
+    from donor_sampling import disease_key
     from enrichr_client import (EnrichrError, fetch_enrichment, read_enrichment_results,
                                 write_status, record_enrichment_failure, archive_enrichment_plots)
 
 BMG_DIR = get_path('external.biomedgraphica_dir', absolute=True)
 # Use relative path but resolve it once at module load time to avoid issues with parallel processes
 OUTPUT_DIR = get_path('data.dataset_outputs', absolute=True, create=True)
+# Curated genes a disease's volcano labels, keyed by disease_key. A disease not listed here
+# labels its most significant genes.
+VOLCANO_LABEL_GENES = {"alzheimer disease": Path(__file__).with_name("ad_label_genes.tsv")}
 
 
 def _analysis_r_script():
@@ -34,6 +39,12 @@ def _analysis_r_script():
         return get_path("analysis.r_script", absolute=True)
     except KeyError:
         return str(Path(__file__).with_name("run_casestudy.R"))
+
+
+def _volcano_label_genes(comparison_name):
+    """The workflow's comparison name is the disease name only for a disease-vs-normal run;
+    other contrasts are "<scope>_by_<label>", so they match no list."""
+    return VOLCANO_LABEL_GENES.get(disease_key(pd.Series([comparison_name])).iloc[0])
 
 
 def create_directories_parallel(directories):
@@ -206,7 +217,8 @@ def omic_analysis(disease_name: str, data_dict: dict, enable_plotting: bool = Tr
                                              ref_csv=Path(base_dir).resolve() / f"foranalysis_combined_normal_df_{disease_name}.csv",
                                              alt_csv=Path(base_dir).resolve() / f"foranalysis_combined_disease_df_{disease_name}.csv",
                                              input_scale=input_scale,
-                                             ref_label=ref_label, alt_label=alt_label, timeout=r_timeout)
+                                             ref_label=ref_label, alt_label=alt_label, timeout=r_timeout,
+                                             label_genes=_volcano_label_genes(disease_name))
         except Exception as error:
             de_plots = {"status": "failed", "files": [], "error": f"{type(error).__name__}: {error}"}
             print(f"[DE plots] Failed; DE and enrichment results are preserved: {error}")
@@ -299,8 +311,11 @@ def perform_unpaired_differential_expression(disease_df, normal_df,
         for name, table in tables.items():
             if table.columns.tolist() != list(DE_RESULT_DTYPES):
                 raise ValueError(f"Invalid DE output columns: {name}")
-            numeric = table[["log2_fold_change", "effect_size", "p_value", "FDR", "abs_log2_fc"]]
-            if table["Name"].isna().any() or not table["Name"].is_unique or not np.isfinite(numeric.to_numpy()).all():
+            # log2_fold_change = log2(mean disease / mean normal) is +-Inf when one group mean is 0
+            numeric = table[["effect_size", "p_value", "FDR"]]
+            fold = table[["log2_fold_change", "abs_log2_fc"]]
+            if (table["Name"].isna().any() or not table["Name"].is_unique or not np.isfinite(numeric.to_numpy()).all()
+                    or fold.isna().to_numpy().any()):
                 raise ValueError(f"Invalid gene names or statistics in DE output: {name}")
         required_native = [staged_analysis / "DE_results_table.csv", staged_analysis / "analysis_state.rds"]
         for path in required_native:
