@@ -273,7 +273,7 @@ $OCA/scripts/r_env.sh $PY $OCA/tools/omic_tool_refactor/run_ad_sex_stratified.py
 
 This draws `foursector_scatter_AD.{png,pdf}`: for each cohort, the AD-vs-control log2 fold change in females (x) against males (y).
 - It is the figure first drawn on 2026-10-30 in `AD_20261027_v3_omic_only/sex_stratified/`, with two changes:
-  - the colouring cutoff is |log2FC| ≥ 0.25 instead of 0.5, and the title states it;
+  - the colouring cutoff is |log2FC| ≥ 0.15 instead of 0.5 (0.25 until 2026-11-17), and the title states it;
   - the axes are zoomed to the data, ±1.2 on this data, instead of ±5.
 - Both are set in `run_ad_sex_stratified.py`, by `LFC_THRESHOLD` and `AXIS_LIMIT`.
 
@@ -298,7 +298,7 @@ This draws `foursector_scatter_AD.{png,pdf}`: for each cohort, the AD-vs-control
      - `summary.json`, counts at the figure's cutoffs.
    - **Cutoff argument:** the driver passes the cutoff as the R script's optional third argument (default 0.5).
 4. **Figure:** `plot_sex_stratified_scatter.py` draws one panel per cohort.
-   - **Colouring:** a gene is coloured if, in a sex, FDR < 0.05 and |log2FC| ≥ 0.25.
+   - **Colouring:** a gene is coloured if, in a sex, FDR < 0.05 and |log2FC| ≥ 0.15.
      - The driver passes the cutoff with `--lfc-threshold`; the script's default is 0.5.
      - Categories: female-specific, male-specific, both up, both down, discordant.
    - **Axes:** `--axis-limit auto` sets both axes to ±1.2 × the largest |log2FC| in any panel, rounded up to 0.1. All panels share one scale.

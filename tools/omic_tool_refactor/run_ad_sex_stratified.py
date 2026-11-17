@@ -15,7 +15,7 @@
    <output_root>/sex_stratified/<slug>/. The sex figure is not filtered by replication.
 4. Figure: plot_sex_stratified_scatter.py, one panel per cohort, into
    <output_root>/sex_stratified/foursector_scatter_AD.{png,pdf}. A gene is colored in a sex if
-   FDR < 0.05 and |log2FC| >= LFC_THRESHOLD (0.25; the 2026-10-30 figure used 0.5). The axes are
+   FDR < 0.05 and |log2FC| >= LFC_THRESHOLD (0.15; the 2026-10-30 figure used 0.5). The axes are
    zoomed to the data (AXIS_LIMIT "auto"; the 2026-10-30 figure used +/-5).
 
 Run with R set up (scripts/r_env.sh), from any directory:
@@ -45,7 +45,7 @@ COHORTS = (
 OUT_NAME = "foursector_scatter_AD"
 # |log2FC| cutoff for coloring a gene in a sex. 0.5 (the 2026-10-30 figure) left 17, 7 and 4
 # colored genes, because the per-sex fold changes on log2(CP10K + 1) are small.
-LFC_THRESHOLD = 0.25
+LFC_THRESHOLD = 0.15
 TITLE = ("Sex-Specific DEG Landscape in Alzheimer's Disease "
          f"(AD vs Control, joint model on both halves; FDR < 0.05, |log2FC| ≥ {LFC_THRESHOLD:g})")
 # Both axes span -L..L. "auto": 1.2 x the largest |log2FC| in any panel (1.2 on 2026-11-02, since

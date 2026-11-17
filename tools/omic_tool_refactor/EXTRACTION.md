@@ -40,7 +40,7 @@ These files are not from bb92fab:
   - The defaults are the originals' values, and at the defaults both copies give the originals' outputs. The PNG and category files were checked byte-identical.
 - **`run_ad_sex_stratified.py`:** new.
   - It runs the workflow for the agent's three AD cell types, with the call `run_ad_microglia.py` makes.
-  - It then runs the two scripts with the panel labels of the 2026-10-30 figure, a cutoff of 0.25, `auto` axes, and a title that states the cutoff.
+  - It then runs the two scripts with the panel labels of the 2026-10-30 figure, a cutoff of 0.15 (0.25 until 2026-11-17), `auto` axes, and a title that states the cutoff.
 
 `run_ad_microglia.py` and the files it writes are unchanged.
 
