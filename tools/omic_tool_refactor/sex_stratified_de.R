@@ -14,13 +14,14 @@
 #   interaction = (disease effect in males) - (disease effect in females),
 # the formal test of a sex-dependent disease response.
 #
-# Usage: Rscript sex_stratified_de.R <cohort_dir> <out_dir>
+# Usage: Rscript sex_stratified_de.R <cohort_dir> <out_dir> [abs_log2FC]
 # Writes merged_de.csv (the plot script's input), sex_disease_interaction.csv (all contrasts)
-# and summary.json.
+# and summary.json. abs_log2FC (default 0.5) is the figure's |log2FC| cutoff; it only sets the
+# category counts in summary.json, so pass the value given to the plot script's --lfc-threshold.
 
 suppressPackageStartupMessages({ library(data.table); library(limma) })
 
-LFC_THR <- 0.5   # 4-quadrant figure cutoffs
+LFC_THR <- 0.5   # 4-quadrant figure cutoffs (default; see Usage)
 FDR_THR <- 0.05
 GROUPS <- c("normal.female", "normal.male", "disease.female", "disease.male")
 
@@ -105,7 +106,11 @@ fit_joint_model <- function(expr, meta) {
 }
 
 main <- function(args) {
-  if (length(args) != 2L) stop("Usage: Rscript sex_stratified_de.R <cohort_dir> <out_dir>")
+  if (!length(args) %in% c(2L, 3L)) stop("Usage: Rscript sex_stratified_de.R <cohort_dir> <out_dir> [abs_log2FC]")
+  if (length(args) == 3L) {
+    LFC_THR <- suppressWarnings(as.numeric(args[3]))
+    if (!is.finite(LFC_THR) || LFC_THR <= 0) stop("abs_log2FC must be a positive number.")
+  }
   dir.create(args[2], showWarnings = FALSE, recursive = TRUE)
   cohort <- read_cohort(args[1])
   keep <- cohort$meta$sex %in% c("female", "male")

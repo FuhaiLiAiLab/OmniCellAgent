@@ -1,15 +1,35 @@
 # Mini omic pipeline: AD microglia case study
 
-This folder runs one case study from OmniCellAgent's single-cell omic analysis without the LLM agent: Alzheimer's disease vs normal microglia from brain, compared as metacells from OmniCellTOSG v3.
+This folder runs one case study from OmniCellAgent's single-cell omic analysis without the LLM agent: Alzheimer's disease vs normal microglia from brain, compared as metacells of the OCA MC2 metacell release (OmniCellTOSG v3 on request).
 
 The run has five stages:
-1. selects disease and normal metacells;
+1. selects disease and normal metacells as a discovery half and a replication half;
 2. normalises the expression;
-3. runs limma differential expression (DE);
-4. runs Enrichr pathway enrichment;
+3. runs limma differential expression (DE) in each half and keeps the genes the replication half confirms;
+4. runs Enrichr pathway enrichment on those genes;
 5. draws the case-study figures.
 
-It writes the same files and returns the same result as the agent's `omic_analysis_tool` for this case study (verified 2026-10-30; see `EXTRACTION.md`), with one exception: the volcano plot was redrawn after the extraction (commit `e58bcc7`). So the volcano, panel A of the composite figure and the panel gene tables now differ from the agent's.
+It writes the same files and returns the same result as the agent's workflow (branch `omic-discovery-replication`, `0ca1d45`) for the three AD case-study cohorts, on both data sources (verified 2026-11-17, see `EXTRACTION.md`).
+
+## Discovery and replication
+
+1. **Two halves, no shared person.** Studies with at least 10 metacells and 2 persons in both AD and normal are usable. With two or more, the one with the most persons is the **discovery** half and the rest form the **replication** half. With one, its persons are split between the halves. With none, nothing is run.
+2. **Same DE in each half:** limma on log2(CP10K + 1), `~ group + chrY_score (+ dataset)`, BH FDR.
+3. **Discovery genes:** FDR < 0.05 in the discovery half.
+4. **Replicated genes:** discovery genes that, in the replication half, change in the same direction and have FDR < 0.05, counted over the discovery genes only.
+5. **Output:** the top-level `differential_expression/significant_*.csv` files hold the replicated genes only, in the old seven-column format, with the replication half's statistics. Enrichment uses the same genes. Both halves' full tables are in `discovery/` and `replication/`. `differential_expression/discovery_replication_genes.csv` lists every discovery gene with both halves' statistics. The top-level figures show the replication half.
+
+The top-level `differential_expression/` no longer has `unpaired_differential_expression_results.csv`. Details and caveats: `DISCOVERY_REPLICATION.md`.
+
+On the OCA release (2026-11-17). Metacells are AD / normal, after the cap of 1,000 per group and half:
+
+| AD cohort | discovery half | replication half | discovery genes | replicated (up / down) |
+|---|---|---|---|---|
+| microglia | Rexach2024: 243 / 125 | GSE263468, CSF1R_RD_2024: 131 / 44 | 3,980 | 221 (146 / 75) |
+| astrocyte | Rexach2024: 675 / 648 | GSE263468, CSF1R_RD_2024: 487 / 780 | 8,288 | 2,681 (1,133 / 1,548) |
+| glutamatergic neuron | GSE263468: 1,000 / 1,000 | CSF1R_RD_2024, GSE147528, Rexach2024: 1,000 / 1,000 | 6,880 | 2,913 (1,679 / 1,234) |
+
+Up and down follow limma's test. The reported `log2_fold_change` (a ratio of group means) has the opposite sign for 9, 360 and 149 of these genes. GSE263468 and CSF1R_RD_2024 come from one lab and share six donors, so the neuron halves are not fully person-disjoint.
 
 There are two entry points:
 - **`run_ad_microglia.py`:** the microglia run described below. It is the agent tool's call.
@@ -41,6 +61,21 @@ From Python, with this folder on `sys.path` and R on `PATH` (for example, Python
 import run_ad_microglia
 result = run_ad_microglia.main("/absolute/output_root")  # the result dict; omic_result.json is written only by the command line
 ```
+
+## Metacell source: the OCA MC2 release (default) or OmniCellTOSG v3
+
+By default the cohort comes from the OCA metacell release (`settings.OCA_RELEASE_ROOT`), as in the agent, whose `configs/paths.yaml` sets `external.oca_release_root`. To read OmniCellTOSG v3 instead, set `OMIC_DATA_SOURCE=celltosg`:
+
+```bash
+OMIC_DATA_SOURCE=celltosg $OCA/scripts/r_env.sh $PY $OCA/tools/omic_tool_refactor/run_ad_microglia.py <output_root>
+```
+
+- **What is shared:** the query (disease, cell type, organ), the discovery/replication sampling, the label encoding and every later stage. The release keeps the OmniCellTOSG metadata column names, so `donor_sampling.py` reads it unchanged.
+- **What differs:** `oca_metacell_loader.py` reads the counts from the release's `metacell_counts.h5ad` files. `CellTOSG_Loader` is not used for this source.
+- **Cell-type names:** the release names some cell types by a composite of source labels. Each is renamed to the OmniCellTOSG v3 name of its `CMT_id`, and the original is kept in `CMT_name_release`.
+- **Genes:** matched by gene symbol. A gene is kept when it is an approved protein-coding symbol in every selected file. A gene that one study lacks is dropped, not stored as 0.
+- **Extra files:** `selected_metacells.tsv` (with the `analysis_half` of each metacell) and `gene_axis.json` (genes per study and genes kept). The OmniCellTOSG source writes `labels.csv`, `expression_gene.csv` and `bmg_to_gene_choice.csv` instead.
+- **Not handled:** the release's `possible_duplicate_of` column is not used. GSE147528 is stored twice, and both copies can enter a cohort.
 
 ## Input
 
@@ -84,8 +119,8 @@ It also needs:
 
 | Setting | Value | Set in |
 |---|---|---|
-| metacells per group (cap) | 1,000 | `donor_sampling.DEFAULT_SAMPLE_SIZE` |
-| minimum metacells per group | 10 | `donor_sampling.MIN_METACELLS_PER_GROUP` |
+| metacells per group and half (cap) | 1,000 | `donor_sampling.DEFAULT_SAMPLE_SIZE` |
+| minimum per group and half | 10 metacells, 2 persons | `donor_sampling.MIN_METACELLS_PER_GROUP`, `discovery_replication.MIN_PERSONS_PER_GROUP` |
 | sampling seed | 42 | `omic_fetch_analysis_workflow.py` |
 | normalisation | counts per 10,000 (CP10K) per metacell; DE uses log2(CP10K + 1) | workflow, `run_casestudy.R` |
 | DE significance | Benjamini–Hochberg FDR < 0.05 | `omic_analysis_components.py` → `run_casestudy.R` |
@@ -100,19 +135,19 @@ It also needs:
 run_ad_microglia.py ── disease, cell type, organ
   │
   ▼  omic_fetch_analysis_workflow.py
-1 Select the cohort      donor_sampling.py          disease + normal metacells, shared studies only
-2 Load expression        celltosg_runtime_adapter + CellTOSG_Loader   raw counts, HGNC protein-coding genes
+1 Select the cohort      donor_sampling.py, discovery_replication.py   discovery + replication halves
+2 Load expression        oca_metacell_loader (or CellTOSG_Loader)       raw counts, HGNC protein-coding genes
 3 Normalise, QC          CP10K; 20 most abundant genes
-4 Differential expr.     cohort_diagnostics.py; run_casestudy.R --stage de (limma)
-5 Enrichment             enrichr_client.py → Enrichr: all / up / down gene lists
-6 Case-study figures     run_casestudy.R --stage plots
+4 Differential expr.     run_casestudy.R --stage de per half; discovery_replication.replicate
+5 Enrichment             enrichr_client.py → Enrichr: replicated all / up / down gene lists
+6 Case-study figures     run_casestudy.R --stage plots (replication half)
 7 Pathway plots          kegg_simple.R × 3 (all / up / down)
   │
   ▼
 result dict ── omic_result.json
 ```
 
-The numbers below are from the verified run on 2026-10-30.
+The step details and numbers below are from the verified run on 2026-10-30: OmniCellTOSG v3, one whole cohort, before discovery and replication. Steps 1, 4 and 5 now work per half as in *Discovery and replication*, and the counts there replace those below.
 
 **1. Select the cohort** (`omic_fetch_with_new_loader`, `donor_sampling.sample_known_donor_cohort`)
 - **Vocabularies:** reads the metadata of all metacells and writes every disease and cell-type name, with the matched name on line one, to `available_diseases.txt` (146 names) and `available_cell_types.txt` (757).
@@ -201,14 +236,18 @@ The workflow's result dict, post-processed as the agent tool does, is saved by t
 ├── omic_result.json                         result dict (step 8)
 └── omic_microglial_cell/
     ├── available_diseases.txt, available_cell_types.txt   vocabularies (1)
-    ├── donor_sampling.json                  cohort selection (1)
-    ├── expression_gene.csv, labels.csv, bmg_to_gene_choice.csv   loader output (2)
+    ├── donor_sampling.json                  cohort selection and halves (1)
+    ├── selected_metacells.tsv, gene_axis.json   OCA loader output (2); OmniCellTOSG:
+    │                                        expression_gene.csv, labels.csv, bmg_to_gene_choice.csv
     ├── top_genes_by_expression.csv          abundance check (3)
     ├── cohort_diagnostics.json              cohort checks (4)
-    ├── foranalysis_combined_*_df_*.csv, de_covariates_*.csv   DE inputs (4)
-    ├── differential_expression/             DE tables, COHORT_DIAGNOSTICS.txt (4)
-    ├── enrichment_results/                  Enrichr results per gene list (5)
-    ├── casestudy_R/                         figures, analysis_state.rds (4, 6)
+    ├── foranalysis_combined_*_df_*.csv, de_covariates_*.csv   replication-half DE inputs (4)
+    ├── differential_expression/             replicated genes: significant_*.csv,
+    │                                        discovery_replication_genes.csv, _summary.json (4)
+    ├── discovery/                           discovery half: DE inputs, casestudy_R/, differential_expression/
+    ├── replication/differential_expression/ replication half: genome-wide DE tables
+    ├── enrichment_results/                  Enrichr results per replicated gene list (5)
+    ├── casestudy_R/                         replication half: figures, analysis_state.rds (4, 6)
     ├── plots/                               KEGG and pathway plots (7)
     └── volcano_plots/                       empty; kept from the agent's folder layout
 ```
@@ -232,39 +271,66 @@ The microglia session folder holds 234 files, about 710 MB:
 $OCA/scripts/r_env.sh $PY $OCA/tools/omic_tool_refactor/run_ad_sex_stratified.py <output_root>
 ```
 
-This draws `foursector_scatter_AD.{png,pdf}`: for each cohort, the AD-vs-control log2 fold change in females (x) against males (y). It reproduces the figure first drawn on 2026-10-30 in `AD_20261027_v3_omic_only/sex_stratified/`.
+This draws `foursector_scatter_AD.{png,pdf}`: for each cohort, the AD-vs-control log2 fold change in females (x) against males (y).
+- It is the figure first drawn on 2026-10-30 in `AD_20261027_v3_omic_only/sex_stratified/`, with two changes:
+  - the colouring cutoff is |log2FC| ≥ 0.25 instead of 0.5, and the title states it;
+  - the axes are zoomed to the data, ±1.2 on this data, instead of ±5.
+- Both are set in `run_ad_sex_stratified.py`, by `LFC_THRESHOLD` and `AXIS_LIMIT`.
 
 1. **Cohorts:** the workflow above runs for "microglial cell", "astrocyte" and "glutamatergic neuron", the agent's AD cell types, into `omic_<cell type>/`.
    - The call is the one `run_ad_microglia.py` makes. On the 2026-11-02 data: 1,649, 2,000 and 1,599 metacells.
-   - A cohort folder that already holds its DE inputs is reused, so a `run_ad_microglia.py` output root can be extended without re-running microglia.
+   - A cohort folder with a finished discovery and replication analysis is reused, so a `run_ad_microglia.py` output root can be extended without re-running microglia.
    - A reused folder is not checked for which code or data produced it.
-2. **Sex models:** `sex_stratified_de.R` on each cohort, all three at once. It reads four files from the cohort folder: the two DE input matrices, `de_covariates_*.csv` (the study) and `labels.csv` (sex and donor).
+2. **Whole-cohort inputs (since 2026-11-17):** the sex model uses **both halves together**, the metacells the discovery and replication analysis used. Its colours are not filtered by replication.
+   - The four input files are rebuilt for each cohort in `sex_stratified/<cell type>/inputs/`.
+   - The matrix columns are joined as text, so no value changes.
+   - Each column's study is checked against the half's `de_covariates_*.csv`.
+   - The agent has no sex stage after a discovery and replication run.
+   - On the OCA release, the microglia model ran on all 543 metacells (17,002 genes). That cohort has only 7 normal female donors.
+3. **Sex models:** `sex_stratified_de.R` on each cohort, all three at once. It reads four files: the two DE input matrices, `de_covariates_*.csv` (the study) and `labels.csv` (sex and donor).
    - **Join:** `labels.csv` is joined to the matrix columns by position (disease block, then normal block). The join is checked against each metacell's disease status and study.
    - **Data:** the same log2(CP10K + 1) values and gene filter as the main DE. Metacells without a female or male label are dropped: 4, 15 and 0 in the three cohorts.
    - **Model:** one limma model, `~ 0 + group + dataset` with group = status × sex. The donor (`source|dataset_id|donor_id`) is a random block (`duplicateCorrelation`; within-donor correlation 0.16, 0.23 and 0.19). The fit uses robust, trended `eBayes`.
    - **Contrasts:** the disease effect in each sex (the figure's axes), the sex effect within each status, and the sex × disease interaction.
-   - **Output:** `sex_stratified/<cell type>/merged_de.csv` (the figure's input), `sex_disease_interaction.csv` (every contrast, ordered by interaction p) and `summary.json` (counts).
-3. **Figure:** `plot_sex_stratified_scatter.py` draws one panel per cohort.
-   - **Colouring:** a gene is coloured if, in a sex, FDR < 0.05 and |log2FC| ≥ 0.5. Categories: female-specific, male-specific, both up, both down, discordant.
-   - **Labels:** up to 10 genes per panel.
+   - **Output:**
+     - `sex_stratified/<cell type>/merged_de.csv`, the figure's input;
+     - `sex_disease_interaction.csv`, every contrast, ordered by interaction p;
+     - `summary.json`, counts at the figure's cutoffs.
+   - **Cutoff argument:** the driver passes the cutoff as the R script's optional third argument (default 0.5).
+4. **Figure:** `plot_sex_stratified_scatter.py` draws one panel per cohort.
+   - **Colouring:** a gene is coloured if, in a sex, FDR < 0.05 and |log2FC| ≥ 0.25.
+     - The driver passes the cutoff with `--lfc-threshold`; the script's default is 0.5.
+     - Categories: female-specific, male-specific, both up, both down, discordant.
+   - **Axes:** `--axis-limit auto` sets both axes to ±1.2 × the largest |log2FC| in any panel, rounded up to 0.1. All panels share one scale.
+     - On this data the result is ±1.2. The largest |log2FC| is 0.98 (PTPRG, microglia), so no gene falls outside.
+     - The script's default is the original ±5.
+   - **Labels:** up to 10 genes per panel. Label offsets and spacing scale with the axes.
    - **Output:** `sex_stratified/foursector_scatter_AD.{png,pdf}`, plus `merged_de_categories.csv` per cohort.
+
+The runtime, verification and reading notes below are from the OmniCellTOSG whole-cohort version (2026-11-02). With discovery and replication on the OCA release, the three cohorts took about 19 minutes (2026-11-17). The astrocyte and neuron sex models were stopped after about an hour, unfinished, so the figure has not been drawn on this version yet.
 
 **Runtime:** about an hour from an empty output root (58 minutes on 2026-11-02, 8 CPUs, 64 GB requested, peak about 6 GB):
 - the three cohorts run one after another, about 18 minutes;
 - the sex models then take as long as the slowest, about 40 minutes, almost all of it `duplicateCorrelation` on about 18,500 genes;
 - the figure takes seconds.
 
-**Verified 2026-11-02**, a single run of this command into an empty folder, against the 2026-10-30 outputs in `AD_20261027_v3_omic_only`:
+**Verified 2026-11-02** with the cutoff at 0.5, as in 2026-10-30. A single run of this command went into an empty folder and was compared with the 2026-10-30 outputs in `AD_20261027_v3_omic_only`:
 - For each cohort, the four sex-model inputs are byte-identical.
 - So are `merged_de.csv`, `sex_disease_interaction.csv`, `merged_de_categories.csv` and the PNG.
 - `summary.json` differs only in `cohort_dir`, and the PDF only in its creation date.
 - See `COMPARISON.md` in the check folder.
 
-This check ran before the volcano change of `e58bcc7`. That commit changes only the volcano plot (plot stage) of `run_casestudy.R`, not the four files the sex models read.
+A second run, after the volcano change of `e58bcc7` and still at the 0.5 cutoff, gave the same result.
+
+A third run, at 0.25, reused that run's cohort folders and took 40 minutes. It left `merged_de.csv` and `sex_disease_interaction.csv` unchanged. The categories, the `summary.json` counts and the figure change, as intended.
 
 **Reading it:**
-- At the figure's cutoffs the panels are nearly empty: 17, 7 and 4 coloured genes.
-  - Each sex has 764–1,953 genes at FDR < 0.05, but their median |log2FC| is about 0.1. Most fall inside the ±0.5 band.
+- **Coloured genes:** 222, 112 and 157 in microglia, astrocytes and glutamatergic neurons at |log2FC| ≥ 0.25. At 0.5 there were only 17, 7 and 4.
+  - Each sex has 764–1,953 genes at FDR < 0.05, but their median |log2FC| is about 0.1. Most fall inside the band.
+- **"Female-specific" and "male-specific" are not tested sex differences.** They mean the gene passed both cutoffs in one sex and not in the other. Lowering the cutoff makes this weaker:
+  - Of the 199, 101 and 150 one-sex genes, 161, 91 and 130 change in the same direction in the other sex.
+  - Only 88, 32 and 11 have a sex × disease interaction at FDR < 0.05.
+  - The excess of female-specific genes in glutamatergic neurons (114 female vs 36 male) may partly reflect the small female control group: 10 donors, against 25 male. Noisier estimates push more significant genes past a fold-change cutoff.
 - **Do not cite the interaction counts in `summary.json` and `sex_disease_interaction.csv` yet.**
   - Y-chromosome genes come out as significant sex × disease interactions (FDR < 0.05) in every cohort: RPS4Y1 in microglia; UTY, DDX3Y, USP9Y and NLGN4Y in astrocytes; DDX3Y in glutamatergic neurons. That points to leftover study × sex × status confounding.
   - No donor-level sex-label permutation has been run to show the counts exceed chance.
@@ -278,7 +344,7 @@ This check ran before the volcano change of `e58bcc7`. That commit changes only 
   - In a 2026-10-30 check on this cohort, AD and normal labels were shuffled among persons within each study. Each fold still gave 1,469–6,502 genes at FDR < 0.05 (`webapp/sessions/AD_20261030_v3_study_split/STUDY_SPLIT_SUMMARY.md` in the cluster checkout; `webapp/sessions/` is not in git).
   - The leading genes and the MHC signal did replicate across disjoint study sets.
 - **No gene reaches |log2FC| ≥ 1** on the log2(CP10K + 1) scale. The 5,175 FDR < 0.05 genes all have smaller fold changes.
-  - With the agent's |log2FC| ≥ 1 cutoff, the volcano coloured and labelled no genes. That is why `e58bcc7` colours by FDR alone.
+  - With the former |log2FC| ≥ 1 cutoff, the volcano coloured and labelled no genes. That is why `e58bcc7` colours by FDR alone.
   - The volcano's colours therefore mark statistical significance, not large effects.
 - **Enrichr is a live service.** Its libraries can change between runs.
 
@@ -287,9 +353,12 @@ This check ran before the volcano change of `e58bcc7`. That commit changes only 
 | File | Role |
 |---|---|
 | `run_ad_microglia.py` | entry point: the case-study arguments, the call, result post-processing |
-| `settings.py` | data, code and reference paths |
+| `settings.py` | data, code and reference paths; `DATA_SOURCE` (`oca` default, `celltosg`) |
 | `omic_fetch_analysis_workflow.py` | steps 1–8 in order |
-| `donor_sampling.py` | cohort selection (step 1) |
+| `donor_sampling.py` | cohort selection as two halves (step 1) |
+| `discovery_replication.py` | the halves rule and the replication test (steps 1, 4) |
+| `oca_metacell_loader.py` | OCA release metadata and counts (steps 1–2) |
+| `DISCOVERY_REPLICATION.md` | how the discovery and replication halves and genes are formed |
 | `query_value_lists.py` | vocabulary files (step 1) |
 | `celltosg_runtime_adapter.py` | temporary data folder and HGNC gene filter (step 2) |
 | `cohort_diagnostics.py` | cohort checks (step 4) |

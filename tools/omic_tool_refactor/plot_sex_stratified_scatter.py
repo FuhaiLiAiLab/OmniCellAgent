@@ -9,6 +9,7 @@ disease_sex_de_analysis.py. Writes each panel's merged_de_categories.csv next to
 Usage:
     python plot_sex_stratified_scatter.py --panel Microglia=DIR [--panel Astrocyte=DIR ...]
         --out-dir OUT [--out-name NAME] [--title T] [--disease-label AD] [--control-label Ctrl]
+        [--lfc-threshold 0.5] [--axis-limit 5|auto]
 """
 
 import argparse
@@ -64,10 +65,10 @@ _COUNT_BBOX = dict(boxstyle='round,pad=0.1', facecolor='white',
                    alpha=0.5, edgecolor='none')
 
 
-def categorize(df):
-    """Per-gene category of the 4-quadrant figure (|log2FC| >= LFC_THR and FDR < FDR_THR per sex)."""
-    F_sig = (df['FDR_female'] < FDR_THR) & (df['log2FC_female'].abs() >= LFC_THR)
-    M_sig = (df['FDR_male'] < FDR_THR) & (df['log2FC_male'].abs() >= LFC_THR)
+def categorize(df, lfc_thr=LFC_THR):
+    """Per-gene category of the 4-quadrant figure (|log2FC| >= lfc_thr and FDR < FDR_THR per sex)."""
+    F_sig = (df['FDR_female'] < FDR_THR) & (df['log2FC_female'].abs() >= lfc_thr)
+    M_sig = (df['FDR_male'] < FDR_THR) & (df['log2FC_male'].abs() >= lfc_thr)
     FC_F, FC_M = df['log2FC_female'], df['log2FC_male']
     return pd.Series(np.select(
         [F_sig & ~M_sig & (FC_F > 0), F_sig & ~M_sig & (FC_F < 0),
@@ -76,6 +77,20 @@ def categorize(df):
          F_sig & M_sig],
         ['female_specific_up', 'female_specific_down', 'male_specific_up', 'male_specific_down',
          'both_up', 'both_down', 'discordant'], default='ns'), index=df.index)
+
+
+def _tick_step(axis_lim):
+    """Smallest round step with at most three ticks per side (5 -> 2, giving -4..4)."""
+    for step in (0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 5, 10):
+        if axis_lim / step <= 3:
+            return step
+    return 10
+
+
+def auto_axis_limit(dfs):
+    """1.2 x the largest |log2FC| of any gene in any panel, rounded up to 0.1, shared by all panels."""
+    largest = max(max(df['log2FC_female'].abs().max(), df['log2FC_male'].abs().max()) for df in dfs)
+    return math.ceil(12 * largest - 1e-9) / 10
 
 
 def _remove_overlaps(cands, min_dx=0.80, min_dy=0.80):
@@ -88,8 +103,10 @@ def _remove_overlaps(cands, min_dx=0.80, min_dy=0.80):
     return placed
 
 
-def make_scatter(ax, df, ct_label, dis, ctrl):
-    cat = categorize(df)
+def make_scatter(ax, df, ct_label, dis, ctrl, lfc_thr=LFC_THR, axis_lim=AXIS_LIM):
+    # label offsets and spacing were set for the original +/-5 axes; they scale with the limit
+    scale = axis_lim / AXIS_LIM
+    cat = categorize(df, lfc_thr)
     mask_color = cat != 'ns'
 
     # background (non-significant)
@@ -118,19 +135,22 @@ def make_scatter(ax, df, ct_label, dis, ctrl):
     # reference lines, below all data points
     ax.axhline(0, color='#4D4D4D', lw=0.5, ls='--', zorder=1)
     ax.axvline(0, color='#4D4D4D', lw=0.5, ls='--', zorder=1)
-    ax.plot([-AXIS_LIM, AXIS_LIM], [-AXIS_LIM, AXIS_LIM],
+    ax.plot([-axis_lim, axis_lim], [-axis_lim, axis_lim],
             color='#C0C0C0', lw=0.6, ls='--', zorder=1, alpha=0.60)
 
     # threshold zone fill
     ax.add_patch(Rectangle(
-        (-LFC_THR, -LFC_THR), 2 * LFC_THR, 2 * LFC_THR,
+        (-lfc_thr, -lfc_thr), 2 * lfc_thr, 2 * lfc_thr,
         facecolor='#F0F0F0', alpha=0.25, edgecolor='none', zorder=0.5,
     ))
 
-    ax.set_xlim(-AXIS_LIM, AXIS_LIM)
-    ax.set_ylim(-AXIS_LIM, AXIS_LIM)
-    ax.set_xticks([-4, -2, 0, 2, 4])
-    ax.set_yticks([-4, -2, 0, 2, 4])
+    ax.set_xlim(-axis_lim, axis_lim)
+    ax.set_ylim(-axis_lim, axis_lim)
+    step = _tick_step(axis_lim)
+    n_ticks = int(axis_lim / step + 1e-9)
+    ticks = [i * step for i in range(-n_ticks, n_ticks + 1)]
+    ax.set_xticks(ticks)
+    ax.set_yticks(ticks)
     ax.set_xlabel(f'log2FC (Female {dis}/{ctrl})', fontsize=8.5)
     ax.set_ylabel(f'log2FC (Male {dis}/{ctrl})',   fontsize=8.5)
     ax.set_title(ct_label, fontsize=9)
@@ -165,20 +185,21 @@ def make_scatter(ax, df, ct_label, dis, ctrl):
         -np.log10(cand['FDR_female'].clip(lower=eps)) * cand['log2FC_female'].abs() +
         -np.log10(cand['FDR_male'].clip(lower=eps))   * cand['log2FC_male'].abs()
     )
-    in_range = ((cand['log2FC_female'].abs() < AXIS_LIM * 0.90) &
-                (cand['log2FC_male'].abs()   < AXIS_LIM * 0.90))
+    in_range = ((cand['log2FC_female'].abs() < axis_lim * 0.90) &
+                (cand['log2FC_male'].abs()   < axis_lim * 0.90))
     cand = cand[in_range].nlargest(N_LABEL * 3, 'score')
 
     kept = _remove_overlaps(
         [(float(r['log2FC_female']), float(r['log2FC_male']),
           r['gene'], float(r['score']))
-         for _, r in cand.iterrows()]
+         for _, r in cand.iterrows()],
+        min_dx=0.80 * scale, min_dy=0.80 * scale,
     )[:N_LABEL]
 
     for x, y, gene, _ in kept:
         sx, sy = (1 if x >= 0 else -1), (1 if y >= 0 else -1)
-        xt = np.clip(x + sx * 0.55, -AXIS_LIM * 0.93, AXIS_LIM * 0.93)
-        yt = np.clip(y + sy * 0.55, -AXIS_LIM * 0.93, AXIS_LIM * 0.93)
+        xt = np.clip(x + sx * 0.55 * scale, -axis_lim * 0.93, axis_lim * 0.93)
+        yt = np.clip(y + sy * 0.55 * scale, -axis_lim * 0.93, axis_lim * 0.93)
         ax.annotate(gene, xy=(x, y), xytext=(xt, yt),
                     fontsize=5.5, ha='center', va='center',
                     color='#111111', zorder=11,
@@ -196,11 +217,33 @@ def main():
     parser.add_argument('--title', default='Sex-Specific DEG Landscape (Disease vs Control)')
     parser.add_argument('--disease-label', default='Disease')
     parser.add_argument('--control-label', default='Ctrl')
+    parser.add_argument('--lfc-threshold', type=float, default=LFC_THR,
+                        help='a gene is colored in a sex if |log2FC| >= this and FDR < 0.05 '
+                             '(default %(default)s, the Fig. 3G cutoff)')
+    parser.add_argument('--axis-limit', default=str(AXIS_LIM),
+                        help='both axes span -L..L: a number (default %(default)s, the Fig. 3G axes) or "auto" '
+                             '(1.2 x the largest |log2FC| in any panel, rounded up to 0.1)')
     args = parser.parse_args()
     panels = [p.split('=', 1) for p in args.panel]
     if any(len(p) != 2 for p in panels):
         parser.error('--panel takes LABEL=DIR')
+    if not args.lfc_threshold > 0:
+        parser.error('--lfc-threshold must be positive')
     os.makedirs(args.out_dir, exist_ok=True)
+    frames = [pd.read_csv(os.path.join(folder, 'merged_de.csv')) for _, folder in panels]
+    if args.axis_limit == 'auto':
+        axis_lim = auto_axis_limit(frames)
+    else:
+        try:
+            axis_lim = float(args.axis_limit)
+        except ValueError:
+            parser.error('--axis-limit takes a number or "auto"')
+        if not axis_lim > 0:
+            parser.error('--axis-limit must be positive')
+    outside = sum(int(((df['log2FC_female'].abs() > axis_lim) | (df['log2FC_male'].abs() > axis_lim)).sum())
+                  for df in frames)
+    if outside:
+        print(f'Warning: {outside} genes lie outside the +/-{axis_lim:g} axes and are not shown')
 
     # one row of up to three panels, else two columns as in the original 2x2 grid
     ncols = len(panels) if len(panels) <= 3 else 2
@@ -212,10 +255,10 @@ def main():
         left=0.08 if ncols > 1 else 0.13, right=0.97 if ncols > 1 else 0.95,
         top=0.93 - 0.03 * (nrows == 1), bottom=0.12 + 0.08 * (nrows == 1),
     )
-    for idx, (label, folder) in enumerate(panels):
+    for idx, ((label, folder), df) in enumerate(zip(panels, frames)):
         r, c = divmod(idx, ncols)
-        df = pd.read_csv(os.path.join(folder, 'merged_de.csv'))
-        cat = make_scatter(fig.add_subplot(gs[r, c]), df, label, args.disease_label, args.control_label)
+        cat = make_scatter(fig.add_subplot(gs[r, c]), df, label, args.disease_label, args.control_label,
+                           args.lfc_threshold, axis_lim)
         df.assign(category=cat).to_csv(os.path.join(folder, 'merged_de_categories.csv'), index=False)
         print(f'{label}: ' + ', '.join(f'{k} {v}' for k, v in cat.value_counts().items()))
 

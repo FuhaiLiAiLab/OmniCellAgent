@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from cohort_diagnostics import _usable_donor_mask, donor_key_columns, donor_keys
+from discovery_replication import HALVES, MIN_PERSONS_PER_GROUP, assign_same_study
 
 # Maximum metacells per disease/control group; the workflow and the cell-type lookup use it too
 DEFAULT_SAMPLE_SIZE = 1000
@@ -84,34 +85,37 @@ def _normal_mask(values):
     return values.astype("string").str.strip().str.lower().eq("normal").fillna(False)
 
 
-def sample_known_donor_cohort(metadata, conditions, field_alias, sample_size=DEFAULT_SAMPLE_SIZE,
-                              random_state=42, min_metacells=MIN_METACELLS_PER_GROUP):
-    """Independently cap each pool while covering the maximum number of donors.
+def _persons(rows):
+    """One key per row naming its person: source, study and donor ID. Rows without a usable
+    donor ID share one key per source and study, because their donors cannot be told apart."""
+    donor_id = rows["donor_id"].where(_usable_donor_mask(rows["donor_id"]), "")
+    return donor_keys(rows.assign(donor_id=donor_id))
 
-    Return selected metadata and per-group counts. A pool smaller than the cap
-    contributes every eligible metacell; the other pool retains its own cap.
-    Take one metacell per donor before additional rounds. Donors with exhausted
-    pools drop out of later rounds. If donors exceed the cap, randomly select
-    as many distinct donors as there are slots, using one metacell from each.
 
-    Only metacells with a usable donor ID are eligible.
+def sample_discovery_replication(metadata, conditions, field_alias, sample_size=DEFAULT_SAMPLE_SIZE,
+                                 random_state=42, min_metacells=MIN_METACELLS_PER_GROUP):
+    """Select a disease/control cohort as a discovery half and a replication half.
 
-    Only the datasets (dataset_id) that contribute eligible metacells to both
-    groups are kept, before sampling. A dataset that holds one group only
-    carries its study effects into that group alone, where no model can
-    separate them from the disease effect.
+    Only metacells with a usable donor ID are eligible. The two halves share no person.
+    discovery_replication.assign_same_study divides the datasets that hold both groups,
+    by study when two or more qualify and by person inside the only one otherwise. Each
+    group of each half is capped at sample_size metacells: a pool smaller than the cap
+    contributes every eligible metacell; otherwise one metacell is taken per donor before
+    additional rounds (donors with exhausted pools drop out of later rounds), and if
+    donors exceed the cap, as many distinct donors as there are slots are drawn at random.
 
-    Raise ValueError if either group has fewer than min_metacells eligible
-    metacells after these rules (duplicate matrix rows count once).
+    Return the selected metadata with an "analysis_half" column ("discovery" or
+    "replication") and a summary; summary["design"] records how the halves were formed.
+    Raise ValueError when no rule gives every group of both halves at least min_metacells
+    metacells and discovery_replication.MIN_PERSONS_PER_GROUP persons (duplicate matrix
+    rows count once).
     """
     if sample_size < 1:
         raise ValueError("sample_size must be a positive integer")
     if min_metacells < 1:
         raise ValueError("min_metacells must be a positive integer")
     disease_column = field_alias.get("disease", "disease_BMG_name")
-    pointer_columns = POINTER_COLUMNS
-    required = {"donor_id", disease_column, *pointer_columns}
-    required.add("dataset_id")
+    required = {"donor_id", "dataset_id", disease_column, *POINTER_COLUMNS}
     missing = required - set(metadata.columns)
     if missing:
         raise ValueError(f"Known-donor sampling requires metadata columns: {', '.join(sorted(missing))}")
@@ -119,22 +123,20 @@ def sample_known_donor_cohort(metadata, conditions, field_alias, sample_size=DEF
     resolved = {field_alias.get(key, key): value for key, value in conditions.items()
                 if value is not None}
     scoped = _scope(metadata, resolved, disease_column)
-
     pools = {
         "disease": scoped.loc[_disease_mask(scoped[disease_column], resolved.get(disease_column))],
         "control": scoped.loc[_normal_mask(scoped[disease_column])],
     }
-    usable = {name: _usable_donor_mask(pool["donor_id"]) for name, pool in pools.items()}
-    eligible = {name: pool.loc[usable[name]] for name, pool in pools.items()}
+    eligible = {name: pool.loc[_usable_donor_mask(pool["donor_id"])] for name, pool in pools.items()}
 
-    shared = sorted(set(eligible["disease"]["dataset_id"]) & set(eligible["control"]["dataset_id"]))
-    if not shared:
-        raise ValueError("No dataset contributes eligible metacells to both the disease and "
-                         "the control group, so no within-dataset comparison is possible")
-    control_source = "shared_datasets"
-    print(f"[Donor sampling] shared datasets only: {len(shared)} datasets hold both groups")
+    groups = {name: rows.drop_duplicates(POINTER_COLUMNS).assign(_person=_persons(rows))
+              for name, rows in eligible.items()}
+    assignment, design = assign_same_study(groups["disease"], groups["control"], min_metacells)
+    if assignment is None:
+        raise ValueError(f"No discovery and replication halves: {design['reason']}")
+    print(f"[Donor sampling] discovery and replication halves: {design['route']}")
 
-    selected, summary = [], {
+    summary = {
         "requested_per_group": sample_size,
         "random_state": random_state,
         "strategy": "maximize_donors_then_round_robin",
@@ -143,62 +145,30 @@ def sample_known_donor_cohort(metadata, conditions, field_alias, sample_size=DEF
         "keep_unknown_donor": False,
         "control_cell_type": None,
         "disease_cell_label": None,
-        "shared_datasets_only": True,
-        "shared_datasets": shared,
         "borrow_controls": False,
-        "control_source": control_source,
+        "control_source": "shared_datasets",
         "across_datasets": None,
         "min_metacells_per_group": min_metacells,
+        "min_persons_per_group": MIN_PERSONS_PER_GROUP,
+        "design": design,
+        "halves": {half: {} for half in HALVES},
     }
-    empty_groups, small_groups = [], []
-    for name, pool in pools.items():
-        rows = eligible[name]
-        in_shared = rows["dataset_id"].isin(shared)
-        excluded_not_shared = int((~in_shared).sum())
-        rows = rows.loc[in_shared]
-        unique = rows.drop_duplicates(pointer_columns)
-        take = min(sample_size, len(unique))
-        chosen = (unique.copy() if take == len(unique)
-                  else _sample_across_donors(unique, take, random_state))
-        unique_known = unique.loc[_usable_donor_mask(unique["donor_id"])]
-        chosen_known = chosen.loc[_usable_donor_mask(chosen["donor_id"])]
-        available_donors = int(donor_keys(unique_known).nunique())
-        selected_donors = int(donor_keys(chosen_known).nunique())
-        summary[name] = {
-            "matching_rows": len(pool),
-            "excluded_unknown_donor": int((~usable[name]).sum()),
-            "excluded_not_in_shared_dataset": excluded_not_shared,
-            "included_unknown_donor": len(chosen) - len(chosen_known),
-            "duplicate_rows_removed": len(rows) - len(unique),
-            "known_donor_available": len(unique_known),
-            "selected": len(chosen),
-            "donors_available": available_donors,
-            "donors_selected": selected_donors,
-            "unique_donor_ids_available": int(unique_known.donor_id.astype(str).str.strip().nunique()),
-            "unique_donor_ids_selected": int(chosen_known.donor_id.astype(str).str.strip().nunique()),
-        }
-        if "dataset_id" in chosen.columns:
-            summary[name]["selected_per_dataset"] = {
-                str(dataset): int(n) for dataset, n in chosen["dataset_id"].astype(str).value_counts().items()}
-        action = "using all available" if take == len(unique) else "donor-balanced without replacement"
-        print(
-            f"[Donor sampling] {name}: matching={len(pool):,}; "
-            f"excluded unknown/unusable donor={int((~usable[name]).sum()):,}; "
-            f"excluded outside shared datasets={excluded_not_shared:,}; "
-            f"known-donor available={len(unique_known):,}; requested={sample_size:,}; "
-            f"selected={take:,} ({action}); "
-            f"donors selected={selected_donors:,}/{available_donors:,}; "
-            f"duplicate rows removed={len(rows) - len(unique):,}."
-        )
-        if not take:
-            empty_groups.append(name)
-        elif len(unique) < min_metacells:
-            small_groups.append(f"{name} ({len(unique):,})")
-        selected.append(chosen)
-
-    kind = "known-donor metacells"
-    if empty_groups:
-        raise ValueError(f"No {kind} available for: {', '.join(empty_groups)}")
-    if small_groups:
-        raise ValueError(f"Fewer than {min_metacells:,} {kind} available for: {', '.join(small_groups)}")
+    selected = []
+    for name in ("disease", "control"):
+        for half in HALVES:
+            rows = groups[name].loc[(assignment[name] == half).to_numpy()]
+            take = min(sample_size, len(rows))
+            chosen = rows.copy() if take == len(rows) else _sample_across_donors(rows, take, random_state)
+            summary["halves"][half][name] = {
+                "available": len(rows),
+                "selected": len(chosen),
+                "persons_available": int(rows["_person"].nunique()),
+                "persons_selected": int(chosen["_person"].nunique()),
+                "selected_per_dataset": {str(dataset): int(n) for dataset, n
+                                         in chosen["dataset_id"].astype(str).value_counts().items()},
+            }
+            print(f"[Donor sampling] {half} {name}: available={len(rows):,}; selected={len(chosen):,}; "
+                  f"persons selected={chosen['_person'].nunique():,}/{rows['_person'].nunique():,}; "
+                  f"datasets={chosen['dataset_id'].nunique():,}.")
+            selected.append(chosen.drop(columns="_person").assign(analysis_half=half))
     return pd.concat(selected, ignore_index=True), summary

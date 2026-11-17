@@ -9,6 +9,7 @@ import json
 
 from subprocess_r import run_r_script
 from de_results_io import DE_RESULT_DTYPES, read_de_results
+from discovery_replication import HALVES, replicate
 from r_plotting import render_analysis_plots
 from enrichr_client import (EnrichrError, fetch_enrichment,
                             write_status, record_enrichment_failure, archive_enrichment_plots)
@@ -16,6 +17,11 @@ from enrichr_client import (EnrichrError, fetch_enrichment,
 
 def _analysis_r_script():
     return str(Path(__file__).with_name("run_casestudy.R"))
+
+
+# Curated Alzheimer's disease genes the volcano may label (the agent uses this list for an AD
+# comparison only; this folder runs AD only)
+AD_LABEL_GENES = Path(__file__).with_name("ad_label_genes.tsv")
 
 
 def create_directories_parallel(directories):
@@ -39,64 +45,41 @@ def _resolve_gene_names(gene_names, n_features: int) -> list:
     return names
 
 
-def omic_analysis(disease_name: str, data_dict: dict, session_dir: str = None, gene_names: list = None, diagnostics_text: str = "", *,
-                  ref_label="Healthy", alt_label="Diseased", input_scale="linear_cp10k", r_timeout=3600,
-                  enrichment_timeout=60) -> dict:
-    """
-    Perform omic analysis on the input data dictionary.
+def _de_frames(data_dict, gene_names):
+    """The genes x samples frames R reads, and the dataset covariate table (or None).
 
-    Args:
-        disease_name (str): The name of the disease for which the analysis is performed.
-        data_dict (dict): A dictionary containing omic data.
-        session_dir (str): Session directory path to save results.
-        ref_label, alt_label: Actual group names; the R contrast is alternate minus reference.
-        input_scale: Explicit expression scale supplied to R; default linear CP10K.
-        r_timeout: Maximum R subprocess duration in seconds.
-        enrichment_timeout: Timeout in seconds for each real Enrichr HTTP request.
-
-    Returns:
-        dict: A dictionary containing the results of the omic analysis.
+    Return (disease frame, normal frame, covariates): each frame has a leading "Name" column
+    and one column per metacell; covariates names the source dataset of each sample column,
+    for the dataset term of the limma model.
     """
     combined_normal_matrix = data_dict.get("normal_omic_feature", None)
     combined_disease_matrix = data_dict.get("disease_omic_feature", None)
-
-    # Print memory info
     print(f"Input matrices - Disease: {combined_disease_matrix.shape}, Normal: {combined_normal_matrix.shape}")
 
     # Fill NaN values with 0
     combined_disease_matrix = np.nan_to_num(combined_disease_matrix, nan=0.0)
     combined_normal_matrix = np.nan_to_num(combined_normal_matrix, nan=0.0)
 
-    n_features = combined_disease_matrix.shape[1]
-    gene_names = _resolve_gene_names(gene_names, n_features)
-
     # The workflow supplies an HGNC protein-coding mapping to CellTOSG, which
     # selects one representative column per retained symbol. With the bundled
     # reference and current BMG mapping this is 19,109 genes; use the supplied
     # names rather than assuming a fixed width or rebuilding the entity axis.
-    print("Creating disease DataFrame...")
+    gene_names = _resolve_gene_names(gene_names, combined_disease_matrix.shape[1])
     combined_disease_df = pd.DataFrame(
         combined_disease_matrix.T,
         columns=[f'ds_sample_{i}' for i in range(combined_disease_matrix.shape[0])],
     )
     combined_disease_df.insert(0, 'Name', gene_names)
-    del combined_disease_matrix
-    gc.collect()
-
-    print("Creating normal DataFrame...")
     combined_normal_df = pd.DataFrame(
         combined_normal_matrix.T,
         columns=[f'ns_sample_{i}' for i in range(combined_normal_matrix.shape[0])],
     )
     combined_normal_df.insert(0, 'Name', gene_names)
-    del combined_normal_matrix
+    del combined_disease_matrix, combined_normal_matrix
     gc.collect()
-
-    # Print the shapes of the aggregated DataFrames
     print(f"Disease DataFrame shape after aggregation: {combined_disease_df.shape}")
     print(f"Normal DataFrame shape after aggregation: {combined_normal_df.shape}")
 
-    # Source dataset of each sample column, for the dataset term of the limma model
     covariates = None
     normal_ids = data_dict.get("normal_dataset_id")
     disease_ids = data_dict.get("disease_dataset_id")
@@ -105,98 +88,133 @@ def omic_analysis(disease_name: str, data_dict: dict, session_dir: str = None, g
             "sample": combined_normal_df.columns[1:].tolist() + combined_disease_df.columns[1:].tolist(),
             "dataset_id": list(normal_ids) + list(disease_ids),
         })
+    return combined_disease_df, combined_normal_df, covariates
 
-    # Resolve the base directory for all analysis outputs
-    base_dir = session_dir
-    print(f"Using session directory for analysis results: {session_dir}")
-    os.makedirs(base_dir, exist_ok=True)
 
-    # The R adapter below exports these matrices once, in this same session.
+def omic_analysis_discovery_replication(disease_name: str, half_data: dict, session_dir: str,
+                                        gene_names: list = None, diagnostics_text: str = "", *,
+                                        ref_label="Healthy", alt_label="Diseased", input_scale="linear_cp10k",
+                                        r_timeout=3600, enrichment_timeout=60, de_fdr=0.05,
+                                        sig_top_n=1000) -> dict:
+    """Differential expression under the discovery and replication protocol.
 
-    de_output_dir = os.path.join(base_dir, "differential_expression")
-    volcano_dir = os.path.join(base_dir, "volcano_plots")
-    enrich_output_dir = os.path.join(base_dir, "enrichment_results")
-    plot_enrich_dir = os.path.join(enrich_output_dir, "enrichment_plots")
+    half_data maps "discovery" and "replication" to a data_dict (the two groups' matrices,
+    their source datasets and the chrY flag). limma runs once per half, and only the genes
+    the replication half confirms (discovery_replication.replicate) reach the significant-gene
+    files, the enrichment and the volcano labels. Files, under session_dir:
 
-    directories_to_create = [de_output_dir, volcano_dir, enrich_output_dir, plot_enrich_dir]
-    create_directories_parallel(directories_to_create)
+    - discovery/: the discovery half's input matrices, casestudy_R/ and differential_expression/.
+    - replication/differential_expression/: the replication half's five tables, FDR over all genes.
+    - the session folder itself: the replication half's input matrices and casestudy_R/ (its
+      limma state and the figures, which therefore show the replication half).
+    - differential_expression/: discovery_replication_genes.csv (one row per discovery gene,
+      both halves' statistics), discovery_replication_summary.json, and the four significant_*
+      files holding replicated genes only: the replication half's fold change, effect size
+      and p-value, with FDR over the discovery genes.
 
+    Returns the output folders, the stage statuses and "discovery_replication", the gene counts.
+    """
+    base_dir = Path(session_dir).resolve()
+    de_output_dir = base_dir / "differential_expression"
+    volcano_dir = base_dir / "volcano_plots"
+    enrich_output_dir = base_dir / "enrichment_results"
+    plot_enrich_dir = enrich_output_dir / "enrichment_plots"
+    create_directories_parallel([str(de_output_dir), str(volcano_dir), str(enrich_output_dir), str(plot_enrich_dir)])
     if diagnostics_text:
-        try:
-            with open(os.path.join(de_output_dir, "COHORT_DIAGNOSTICS.txt"), "w", encoding="utf-8") as handle:
-                handle.write(diagnostics_text + "\n")
-        except Exception as e:
-            print(f"[WARNING] Could not write COHORT_DIAGNOSTICS.txt: {e}")
+        (de_output_dir / "COHORT_DIAGNOSTICS.txt").write_text(diagnostics_text + "\n", encoding="utf-8")
 
-    # Perform the differential expression analysis
-    significant_genes, result_df = perform_unpaired_differential_expression(
-        disease_df=combined_disease_df,
-        normal_df=combined_normal_df,
-        p_value_threshold=0.05,
-        log2fc_threshold=1.5,
-        sig_top_n=1000,  # change to 1000
-        disease=disease_name,
-        de_output_dir=de_output_dir,
-        n_jobs=-1,  # Retained legacy argument; DE execution now belongs to R.
-        session_dir=base_dir,
-        covariates=covariates,
-        chry_covariate=data_dict.get("adjust_chrY", False),
-        ref_label=ref_label,
-        alt_label=alt_label,
-        input_scale=input_scale,
-        r_timeout=r_timeout,
-    )
+    native = {}
+    for half in HALVES:
+        data_dict = half_data[half]
+        # The replication half's matrices and limma state sit in the session folder, where the
+        # plot stage and the report look for them
+        half_base = base_dir if half == "replication" else base_dir / half
+        disease_df, normal_df, covariates = _de_frames(data_dict, gene_names)
+        print(f"[DE] {half} half: {disease_df.shape[1] - 1:,} {alt_label} vs {normal_df.shape[1] - 1:,} {ref_label} metacells")
+        perform_unpaired_differential_expression(
+            disease_df=disease_df, normal_df=normal_df, p_value_threshold=de_fdr, sig_top_n=sig_top_n,
+            disease=disease_name, de_output_dir=base_dir / half / "differential_expression",
+            session_dir=half_base, covariates=covariates,
+            chry_covariate=data_dict.get("adjust_chrY", False), ref_label=ref_label, alt_label=alt_label,
+            input_scale=input_scale, r_timeout=r_timeout)
+        native[half] = pd.read_csv(half_base / "casestudy_R" / "DE_results_table.csv")
+        del disease_df, normal_df
+        gc.collect()
 
-    enrichment_results = perform_enrichment_analysis(
+    table, summary = replicate(native["discovery"], native["replication"], fdr=de_fdr)
+    table.to_csv(de_output_dir / "discovery_replication_genes.csv", index=False)
+    # The replicated genes in the seven-column contract: the replication half's statistics,
+    # with FDR over the discovery genes
+    replicated = table.loc[table["replicated"]].set_index("Gene")
+    rows = read_de_results(base_dir / "replication" / "differential_expression"
+                           / "unpaired_differential_expression_results.csv").set_index("Name")
+    rows = rows.loc[replicated.index].assign(FDR=replicated["replication_FDR"], is_significant=True)
+    rows = rows.rename_axis("Name").reset_index()[list(DE_RESULT_DTYPES)]
+    up = (replicated["direction"] == "up").to_numpy()
+    # The direction is limma's; the reported fold change is a ratio of group means and can disagree
+    summary["replicated_fold_change_sign_differs"] = int(
+        (np.sign(rows["log2_fold_change"].to_numpy()) != np.where(up, 1, -1)).sum())
+    tables = {
+        "significant_genes_by_fdr": rows.sort_values("FDR").head(sig_top_n),
+        "significant_genes_by_fc": rows.sort_values("abs_log2_fc", ascending=False).head(sig_top_n),
+        "significant_upregulated_genes": rows.loc[up].sort_values("p_value").head(sig_top_n),
+        "significant_downregulated_genes": rows.loc[~up].sort_values("p_value").head(sig_top_n),
+    }
+    for name, frame in tables.items():
+        frame.to_csv(de_output_dir / f"{name}.csv", index=False)
+    (de_output_dir / "discovery_replication_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"[DE] Discovery genes: {summary['discovery_genes']:,}; same direction in replication: "
+          f"{summary['same_direction']:,}; replicated: {summary['replicated_genes']:,}")
+
+    significant_genes = {"all": tables["significant_genes_by_fdr"], "up": tables["significant_upregulated_genes"],
+                         "down": tables["significant_downregulated_genes"]}
+    perform_enrichment_analysis(
         significant_genes=significant_genes, disease_name=disease_name,
-        enrich_output_dir=enrich_output_dir,
-        request_timeout=enrichment_timeout,
-    )
-    enrichment_status = json.loads((Path(enrich_output_dir) / "enrichment_status.json").read_text(encoding="utf-8"))["status"]
+        enrich_output_dir=str(enrich_output_dir), request_timeout=enrichment_timeout)
+    enrichment_status = json.loads((enrich_output_dir / "enrichment_status.json").read_text(encoding="utf-8"))["status"]
     print(f"  - Enrichment analysis: {enrichment_status}")
+
     try:
-        de_plots = render_analysis_plots(_analysis_r_script(), base_dir,
-                                         ref_csv=Path(base_dir).resolve() / f"foranalysis_combined_normal_df_{disease_name}.csv",
-                                         alt_csv=Path(base_dir).resolve() / f"foranalysis_combined_disease_df_{disease_name}.csv",
-                                         input_scale=input_scale,
-                                         ref_label=ref_label, alt_label=alt_label, timeout=r_timeout)
+        # Volcano labels: replicated genes on the curated AD list
+        label_genes = replicated.index.intersection(pd.read_csv(AD_LABEL_GENES, sep="\t")["gene"].astype(str))
+        label_file = base_dir / "casestudy_R" / "replicated_label_genes.tsv"
+        pd.DataFrame({"gene": label_genes}).to_csv(label_file, sep="\t", index=False)
+        de_plots = render_analysis_plots(
+            _analysis_r_script(), base_dir,
+            ref_csv=base_dir / f"foranalysis_combined_normal_df_{disease_name}.csv",
+            alt_csv=base_dir / f"foranalysis_combined_disease_df_{disease_name}.csv",
+            input_scale=input_scale, ref_label=ref_label, alt_label=alt_label, timeout=r_timeout,
+            label_genes=label_file)
     except Exception as error:
         de_plots = {"status": "failed", "files": [], "error": f"{type(error).__name__}: {error}"}
         print(f"[DE plots] Failed; DE and enrichment results are preserved: {error}")
 
-    # Clean up large DataFrames that are no longer needed
-    del combined_disease_df, combined_normal_df, significant_genes, result_df
-    gc.collect()
-
-    # Merge data dictionary with results path dictionary
-    data_and_analysis_dict = {
-        "data_dir": base_dir,  # Use the actual base directory (session or default)
-        "differential_expression_dir": de_output_dir,
-        "volcano_plots_dir": volcano_dir,
-        "enrichment_results_dir": enrich_output_dir,
-        "enrichment_plots_dir": plot_enrich_dir,
+    return {
+        "data_dir": str(base_dir),
+        "differential_expression_dir": str(de_output_dir),
+        "volcano_plots_dir": str(volcano_dir),
+        "enrichment_results_dir": str(enrich_output_dir),
+        "enrichment_plots_dir": str(plot_enrich_dir),
         "enrichment_status": enrichment_status,
         "enrichment_success": enrichment_status in ("success", "empty"),
         "de_plots_status": de_plots["status"],
         "de_plot_files": de_plots["files"],
         "de_plots_error": de_plots.get("error"),
+        "discovery_replication": summary,
     }
-
-    return data_and_analysis_dict
 
 
 def perform_unpaired_differential_expression(disease_df, normal_df,
-                                    p_value_threshold=0.05, log2fc_threshold=1.5,
-                                    sig_top_n=100, n_jobs=16, disease="Disease",
+                                    p_value_threshold=0.05,
+                                    sig_top_n=100, disease="Disease",
                                     de_output_dir=None, *,
                                     session_dir=None, ref_label="Healthy", alt_label="Diseased",
                                     input_scale="linear_cp10k", r_timeout=3600,
                                     covariates=None, chry_covariate=False) -> tuple[dict, pd.DataFrame]:
     """Delegate metacell-level DE to the existing R/limma implementation.
 
-    Preserve the historical function name, positional arguments, five CSVs and
-    (all/up/down subsets, full table) return structure. n_jobs and the former
-    log2fc_threshold argument are retained for callers; neither alters limma.
+    Preserve the historical function name, five CSVs and (all/up/down subsets,
+    full table) return structure.
     Input matrices must be on the explicitly declared scale. covariates, a
     sample/dataset_id table keyed by the matrix column names, adds the source
     dataset to the limma model; chry_covariate adds the chrY expression score
@@ -250,8 +268,11 @@ def perform_unpaired_differential_expression(disease_df, normal_df,
         for name, table in tables.items():
             if table.columns.tolist() != list(DE_RESULT_DTYPES):
                 raise ValueError(f"Invalid DE output columns: {name}")
-            numeric = table[["log2_fold_change", "effect_size", "p_value", "FDR", "abs_log2_fc"]]
-            if table["Name"].isna().any() or not table["Name"].is_unique or not np.isfinite(numeric.to_numpy()).all():
+            # log2_fold_change = log2(mean disease / mean normal) is +-Inf when one group mean is 0
+            numeric = table[["effect_size", "p_value", "FDR"]]
+            fold = table[["log2_fold_change", "abs_log2_fc"]]
+            if (table["Name"].isna().any() or not table["Name"].is_unique or not np.isfinite(numeric.to_numpy()).all()
+                    or fold.isna().to_numpy().any()):
                 raise ValueError(f"Invalid gene names or statistics in DE output: {name}")
         required_native = [staged_analysis / "DE_results_table.csv", staged_analysis / "analysis_state.rds"]
         for path in required_native:

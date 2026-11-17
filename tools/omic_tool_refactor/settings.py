@@ -1,5 +1,14 @@
 """Paths the mini omic pipeline reads; in the agent these come from configs/paths.yaml."""
+import os
 from pathlib import Path
+
+# Metacell source: "oca" (the OCA MC2 metacell release, the default, as the agent's paths.yaml
+# sets external.oca_release_root) or "celltosg" (OmniCellTOSG v3); set OMIC_DATA_SOURCE=celltosg
+# to read the latter
+DATA_SOURCE = os.environ.get("OMIC_DATA_SOURCE", "oca")
+# OCA metacell release: OCA_METACELL_METADATA.csv.gz and groups/<study>/<group>/metacell_counts.h5ad
+OCA_RELEASE_ROOT = ("/storage3/fs1/fuhai.li/Active/lyifei/OmniCellAgent/deliverables/"
+                    "downstream_handoff_20261111/metacells")
 
 # OmniCellTOSG code checkout (provides CellTOSG_Loader); external.omnicell_root in paths.yaml
 OMNICELL_ROOT = "/storage3/fs1/fuhai.li/Active/di.huang/Research/LLM/OmniCellTOSG"
