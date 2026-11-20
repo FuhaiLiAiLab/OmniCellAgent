@@ -26,16 +26,6 @@ select_volcano_labels <- function(results, max_labels = 15L,
                chosen$adj.P.Val, chosen$Gene), , drop = FALSE]
 }
 
-default_label_genes <- function() {
-  # This folder runs the AD case study, so the volcano labels default to ad_label_genes.tsv
-  # beside this script: Alzheimer's disease genes listed by at least two of GWAS Catalog,
-  # KEGG hsa05010, DisGeNET and Jensen DISEASES (Enrichr libraries). NULL if it is absent.
-  script <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
-  if (length(script) != 1L) return(NULL)
-  path <- file.path(dirname(normalizePath(script)), "ad_label_genes.tsv")
-  if (file.exists(path)) path else NULL
-}
-
 parse_de_config <- function(args) {
   allowed <- c("stage", "ref-csv", "alt-csv", "ref-label", "alt-label",
                "input-scale", "de-dir", "state-file",
@@ -90,7 +80,7 @@ parse_de_config <- function(args) {
     state_file = get_option("state-file", file.path(out_dir, "analysis_state.rds")),
     covariates_csv = get_option("covariates-csv", NULL),
     chry_covariate = get_option("chry-covariate", "no"),
-    label_genes = get_option("label-genes", default_label_genes()),
+    label_genes = get_option("label-genes", NULL),
     de_fdr = suppressWarnings(as.numeric(get_option("de-fdr", "0.05"))),
     top_n = suppressWarnings(as.numeric(get_option("top-n", "1000")))
   )
@@ -231,10 +221,28 @@ run_de <- function(inputs, config) {
   fit2 <- limma::eBayes(fit2, robust = TRUE, trend = TRUE)
   res <- limma::topTable(fit2, coef = 1, number = Inf, sort.by = "P", adjust.method = "BH")
   res$Gene <- rownames(res)
-  res <- res[, c("Gene", "logFC", "AveExpr", "t", "P.Value", "adj.P.Val", "B")]
   if (any(!is.finite(as.matrix(res[, c("logFC", "P.Value", "adj.P.Val")])))) {
     stop("limma returned non-finite DE statistics.")
   }
+  # Reported fold change: logFC = log2(mean_alt / mean_ref), the ratio of the two groups'
+  # arithmetic means on the linear scale (CP10K), with no pseudocount and no covariate
+  # adjustment. It is +-Inf when one group mean is 0. limma's own estimate, the
+  # covariate-adjusted difference in mean log2(x + 1) that t, P.Value and adj.P.Val test,
+  # is kept as logFC_limma.
+  lin_ref <- inputs$mat_ref[res$Gene, , drop = FALSE]
+  lin_alt <- inputs$mat_alt[res$Gene, , drop = FALSE]
+  res$logFC_limma <- res$logFC
+  res$mean_ref <- rowMeans(lin_ref, na.rm = TRUE)
+  res$mean_alt <- rowMeans(lin_alt, na.rm = TRUE)
+  res$logFC <- log2(res$mean_alt / res$mean_ref)
+  if (anyNA(res$logFC)) stop("log2(mean_alt / mean_ref) is undefined for some tested genes.")
+  res <- res[, c("Gene", "logFC", "logFC_limma", "mean_ref", "mean_alt", "AveExpr", "t",
+                 "P.Value", "adj.P.Val", "B")]
+  significant <- res$adj.P.Val < config$de_fdr
+  message(sprintf(paste0("Reported logFC = log2(mean_alt / mean_ref): %d genes +-Inf (a group mean of 0), ",
+                         "%d of them FDR < %g; %d FDR < %g genes whose sign differs from logFC_limma"),
+                  sum(is.infinite(res$logFC)), sum(is.infinite(res$logFC) & significant), config$de_fdr,
+                  sum(significant & sign(res$logFC) != sign(res$logFC_limma)), config$de_fdr))
   list(schema_version = 1L, config = config, inputs = inputs, native = res,
        contrast = contrast_str, design_formula = built$formula,
        limma_version = as.character(utils::packageVersion("limma")))
@@ -341,7 +349,7 @@ run_plots <- function(state, config) {
   expr <- state$inputs$expr
   group <- state$inputs$group
   res <- state$native
-  # The following calculations and panels retain the original Rmd code.
+  # The following calculations and panels retain the original Rmd code, except the volcano.
 
   # pca-permanova
 top_genes_pca <- head(res$Gene[order(res$adj.P.Val)], n = min(params$n_pca, nrow(res)))
@@ -379,9 +387,9 @@ message("PERMANOVA (", params$permutations, " permutations): R2 = ",
   # panel-a-volcano
 res$neglog10AdjP <- -log10(pmax(res$adj.P.Val, .Machine$double.xmin))
 res$status <- "NS"
-# Significance is the BH-adjusted P alone (the horizontal line); the sign of logFC sets
-# the direction. Single-cell fold changes are small, so a fold-change cutoff left most
-# cohorts with no colored gene.
+# Significance is the BH-adjusted P alone (the horizontal line); the sign of logFC, the log2
+# ratio of group means, sets the direction. There is no fold-change cutoff: on the former
+# log2(CP10K + 1) scale |logFC| >= 1 left all three AD case-study cohorts with no colored gene.
 res$status[res$adj.P.Val < fdr_thresh & res$logFC > 0] <- "Up"
 res$status[res$adj.P.Val < fdr_thresh & res$logFC < 0] <- "Down"
 res$status <- factor(res$status, levels = c("Down", "NS", "Up"))
@@ -389,6 +397,25 @@ res$is_sig <- with(res, adj.P.Val < fdr_thresh & logFC != 0)
 
 up_n   <- sum(res$status == "Up", na.rm = TRUE)
 down_n <- sum(res$status == "Down", na.rm = TRUE)
+# Axis range. logFC = log2(mean_alt / mean_ref) is +-Inf where one group mean is 0, and genes
+# with near-zero means give extreme ratios that would set the axis. The cap_n most extreme finite
+# values on each side are drawn at the cap_n-th value, and +-Inf genes at the same edge, as
+# triangles; tables keep the true logFC. Applied only with at least 20 * cap_n finite genes,
+# so small inputs are not clipped.
+cap_n <- 10L
+finite_fc <- sort(res$logFC[is.finite(res$logFC)])
+if (length(finite_fc) >= 20L * cap_n) {
+  x_lo <- finite_fc[cap_n]; x_hi <- finite_fc[length(finite_fc) - cap_n + 1L]
+} else {
+  x_lo <- min(finite_fc); x_hi <- max(finite_fc)
+}
+res$logFC_plotted <- pmin(pmax(res$logFC, x_lo), x_hi)
+res$at_edge <- res$logFC < x_lo | res$logFC > x_hi
+edge_note <- if (any(res$at_edge)) {
+  sprintf("Triangles: %d genes beyond the axis range, drawn at its edge\n(%d with FDR < %g; %d with mean 0 in one group)",
+          sum(res$at_edge), sum(res$at_edge & res$status != "NS"), fdr_thresh,
+          sum(!is.finite(res$logFC)))
+} else NULL
 
 # One annotation rule for every disease/cell type: the 10 most significant genes per
 # direction. With --label-genes (a TSV with a `gene` column), only genes on that list are
@@ -402,19 +429,22 @@ if (!is.null(config$label_genes)) {
           basename(config$label_genes))
 }
 lab_df <- select_volcano_labels(label_pool, max_labels = 20L, up_quota = 10L)
-x_min <- min(res$logFC, na.rm = TRUE); x_max <- max(res$logFC, na.rm = TRUE)
+lab_shape <- if (nrow(lab_df)) ifelse(lab_df$at_edge, 24, 21) else 21
+x_min <- x_lo; x_max <- x_hi
 y_max <- max(res$neglog10AdjP, na.rm = TRUE); x_span <- x_max - x_min
 fdr_line <- -log10(fdr_thresh)
 
-fc_axis_lab <- paste0("log2 Fold Change (", params$alt_label, " / ", params$ref_label, ")")
+# logFC is log2 of the ratio of the two groups' mean linear expression (see run_de).
+fc_axis_lab <- paste0("log2(mean ", params$alt_label, " / mean ", params$ref_label, ")")
 
-volcano <- ggplot(res, aes(x = logFC, y = neglog10AdjP)) +
+volcano <- ggplot(res, aes(x = logFC_plotted, y = neglog10AdjP)) +
   geom_hline(yintercept = fdr_line, color = "grey30", linetype = "dashed", linewidth = 0.4) +
   annotate("text", x = x_max, y = fdr_line, label = paste0("FDR = ", fdr_thresh),
            hjust = 1, vjust = -0.4, size = 2.8, color = "grey30") +
-  geom_point(aes(color = status), alpha = 0.75, size = 1.6, stroke = 0) +
+  geom_point(aes(color = status, shape = at_edge), alpha = 0.75, size = 1.6, stroke = 0) +
+  scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 17), guide = "none") +
   # Labeled genes are outlined so each name points at a visible dot.
-  geom_point(data = lab_df, aes(fill = status), shape = 21, color = "black",
+  geom_point(data = lab_df, aes(fill = status), shape = lab_shape, color = "black",
              size = 2.2, stroke = 0.5, show.legend = FALSE) +
   scale_color_manual(values = c(Down = "steelblue3", NS = "grey75", Up = "red3"),
                      labels = c(Down = "Down", NS = "Not significant", Up = "Up"), name = NULL) +
@@ -435,10 +465,11 @@ volcano <- ggplot(res, aes(x = logFC, y = neglog10AdjP)) +
            hjust = 0, vjust = 1, color = "steelblue3", fontface = "bold") +
   scale_x_continuous(expand = expansion(mult = 0.18)) +
   labs(title = paste0("Volcano plot: ", params$alt_label, " vs ", params$ref_label),
-       x = fc_axis_lab, y = expression(-log[10]("BH-adjusted P"))) +
+       x = fc_axis_lab, y = expression(-log[10]("BH-adjusted P")), caption = edge_note) +
   theme_bw() +
   theme(plot.title = element_text(face = "bold"), legend.position = "top",
-        aspect.ratio = 1) +
+        aspect.ratio = 1, plot.title.position = "plot", plot.caption.position = "plot",
+        plot.caption = element_text(hjust = 0, size = 8)) +
   guides(color = guide_legend(override.aes = list(size = 2.5, alpha = 1))) +
   coord_cartesian(clip = "off")
 
@@ -532,6 +563,8 @@ gene_source_rows <- function(genes) {
     gene_symbol = genes,
     gene_full_name = gene_full_names(genes),
     logFC = rows$logFC,
+    logFC_plotted = rows$logFC_plotted,
+    logFC_limma = rows$logFC_limma,
     AveExpr = rows$AveExpr,
     P.Value = rows$P.Value,
     adj.P.Val = rows$adj.P.Val,
