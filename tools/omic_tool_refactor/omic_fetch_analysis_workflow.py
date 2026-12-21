@@ -160,7 +160,8 @@ def select_contrast(Y, mapping: dict):
 
 
 def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "disease",
-                               sample_size: int = DEFAULT_SAMPLE_SIZE, sampling_record: dict = None):
+                               sample_size: int = DEFAULT_SAMPLE_SIZE, sampling_record: dict = None,
+                               keep_unknown_donor: bool = False, borrow_controls: bool = False):
     """
     Fetch single-cell RNA-seq data using the new CellTOSGDataLoader.
 
@@ -184,9 +185,13 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
             group maximizes donor coverage, then fills in rounds across donors;
             use all known-donor metacells if fewer than the limit are available.
 
+    fetch_dict may also hold "control cell type" and "disease cell label"; these,
+    keep_unknown_donor and borrow_controls go to donor_sampling.sample_discovery_replication.
+
     Both groups come only from datasets that hold eligible disease and control
-    metacells (see discovery_replication.assign_same_study). A cohort whose halves
-    would leave a group with fewer than donor_sampling.MIN_METACELLS_PER_GROUP
+    metacells (see discovery_replication.assign_same_study), unless borrow_controls is
+    set and no such datasets give two halves (discovery_replication.assign_across_studies).
+    A cohort whose halves would leave a group with fewer than donor_sampling.MIN_METACELLS_PER_GROUP
     metacells or discovery_replication.MIN_PERSONS_PER_GROUP persons retrieves
     nothing; the reason is returned in the fallback-message slot.
 
@@ -200,10 +205,16 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
     cell_type = fetch_dict.get("cell type", None)
     disease_name = fetch_dict.get("disease", None)
     organ = fetch_dict.get("organ", None)
+    control_cell_type = fetch_dict.get("control cell type", None)
+    disease_cell_label = fetch_dict.get("disease cell label", None)
 
     print(f"\n{'='*60}")
     print(f"[Omic Fetch] Starting scRNA-seq data retrieval")
     print(f"  Cell type: {cell_type}")
+    if control_cell_type or disease_cell_label:
+        print(f"  Control cell type: {control_cell_type}; disease cell label: {disease_cell_label}")
+    if keep_unknown_donor or borrow_controls:
+        print(f"  keep_unknown_donor: {keep_unknown_donor}; borrow_controls: {borrow_controls}")
     print(f"  Disease: {disease_name}")
     print(f"  Organ: {organ}")
     print(f"  Label column: {label}")
@@ -230,7 +241,9 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
         )
         sampled_metadata, sampling_summary = sample_discovery_replication(
             all_metadata, conditions, CellTOSGSubsetBuilder.FIELD_ALIAS,
-            sample_size=sample_size, random_state=42)
+            sample_size=sample_size, random_state=42, keep_unknown_donor=keep_unknown_donor,
+            control_cell_type=control_cell_type, disease_cell_label=disease_cell_label,
+            borrow_controls=borrow_controls)
         os.makedirs(output_dir, exist_ok=True)
         with open(os.path.join(output_dir, "donor_sampling.json"), "w", encoding="utf-8") as handle:
             json.dump(sampling_summary, handle, indent=2)
@@ -419,6 +432,8 @@ def compute_top_genes(X, top_k=100):
 TOP_K_GENES = 20
 
 def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None, session_dir=None,
+                                 control_cell_type=None, disease_cell_label=None,
+                                 keep_unknown_donor=False, borrow_controls=False,
                                  sample_size=DEFAULT_SAMPLE_SIZE,
                                  r_timeout=3600, enrichment_timeout=60):
     """
@@ -449,6 +464,17 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None, se
         sample_size: Maximum metacells per disease/control group of each half
             (default 1000). Maximize donor coverage, then fill in rounds. Use all
             known-donor metacells in a group if fewer than the limit are available.
+        control_cell_type: Cell type of the normal group when it differs from the
+            disease group's cell_type.
+        disease_cell_label: Original source-study label ("cell_type" column) the
+            disease metacells must also carry, e.g. "Malignant epithelial cell".
+        keep_unknown_donor: Default False excludes metacells without a usable donor
+            ID; True keeps them, as one person per source and study.
+        borrow_controls: Default False. True is the fallback when no dataset holds
+            enough of both groups: disease and normal metacells then come from every
+            dataset (discovery_replication.assign_across_studies), the DE model has no
+            dataset term (it would be the disease contrast itself), and the result's
+            `control_source` is "other_datasets" with a `control_note`.
     """
     times = {}
     times['start'] = time.time()
@@ -475,6 +501,10 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None, se
         fetch_dict["cell type"] = cell_type
     if organ is not None:
         fetch_dict["organ"] = organ
+    if control_cell_type is not None:
+        fetch_dict["control cell type"] = control_cell_type
+    if disease_cell_label is not None:
+        fetch_dict["disease cell label"] = disease_cell_label
 
     print(f"[Input] Direct parameters: {fetch_dict}")
     times['input_end'] = time.time()
@@ -493,10 +523,16 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None, se
      actual_label, label_fallback_message, label_mapping) = omic_fetch_with_new_loader(
         fetch_dict, session_dir, label=label,
         sample_size=sample_size, sampling_record=sampling_record,
+        keep_unknown_donor=keep_unknown_donor, borrow_controls=borrow_controls,
     )
-    # "shared_datasets": both groups of both halves come from studies that hold both groups
+    # "shared_datasets": both groups of both halves come from studies that hold both groups;
+    # "other_datasets": controls borrowed from other studies (borrow_controls)
     control_source = sampling_record.get("control_source")
     control_note = None
+    if control_source == "other_datasets":
+        control_note = ("No study holds enough metacells of both groups, so the normal metacells come from "
+                        "other studies than the disease metacells: disease and study effects cannot be "
+                        "separated, and the differentially expressed genes are exploratory.")
     # Discovery and replication: which half each metacell belongs to
     halves = (metadata["analysis_half"].to_numpy()
               if metadata is not None and "analysis_half" in getattr(metadata, "columns", ()) else None)
@@ -638,8 +674,10 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None, se
                     # chrY expression covariate for sex imbalance (off only for a sex contrast)
                     "adjust_chrY": True,
                 }
-                # Source dataset per row, so limma can model the study effect.
-                if (metadata is not None
+                # Source dataset per row, so limma can model the study effect. Not across datasets:
+                # there the term is the disease contrast itself, or it would confine the estimate
+                # to the few datasets that hold both groups.
+                if (control_source != "other_datasets" and metadata is not None
                         and "dataset_id" in metadata.columns and len(metadata) == len(Y)):
                     dataset_ids = metadata["dataset_id"].astype(str).to_numpy()
                     data_dict["normal_dataset_id"] = dataset_ids[Y == contrast["ref_class"]]

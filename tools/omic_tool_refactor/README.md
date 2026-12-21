@@ -1,6 +1,6 @@
-# Mini omic pipeline: AD microglia case study
+# Mini omic pipeline: the case studies without the agent
 
-This folder runs one case study from OmniCellAgent's single-cell omic analysis without the LLM agent: Alzheimer's disease vs normal microglia from brain, compared as metacells of the OCA MC2 metacell release (OmniCellTOSG v3 on request).
+This folder runs OmniCellAgent's single-cell omic analysis for the case studies without the LLM agent: AD, PDAC and LUAD, three cell types each, compared with normal metacells of the OCA MC2 metacell release (OmniCellTOSG v3 on request, AD only). To run them all, see *All nine cohorts*. The step-by-step sections further down describe one cohort, AD microglia.
 
 The run has five stages:
 1. selects disease and normal metacells as a discovery half and a replication half;
@@ -13,7 +13,7 @@ It writes the same files and returns the same result as the agent's workflow (br
 
 ## Discovery and replication
 
-1. **Two halves, no shared person.** Studies with at least 10 metacells and 2 persons in both AD and normal are usable. With two or more, the one with the most persons is the **discovery** half and the rest form the **replication** half. With one, its persons are split between the halves. With none, nothing is run.
+1. **Two halves, no shared person.** Studies with at least 10 metacells and 2 persons in both AD and normal are usable. With two or more, the one with the most persons is the **discovery** half and the rest form the **replication** half. With one, its persons are split between the halves. With none, nothing is run, unless controls may come from other studies (`borrow_controls`, set for PDAC and LUAD).
 2. **Same DE in each half:** limma on log2(CP10K + 1), `~ group + chrY_score (+ dataset)`, BH FDR.
 3. **Discovery genes:** raw p < 0.05 in the discovery half.
 4. **Replicated genes:** discovery genes that, in the replication half, change in the same direction and have raw p < 0.05. No multiple-testing correction (since 2026-11-19; before, FDR < 0.05 in both steps).
@@ -21,19 +21,45 @@ It writes the same files and returns the same result as the agent's workflow (br
 
 The top-level `differential_expression/` no longer has `unpaired_differential_expression_results.csv`. Details and caveats: `DISCOVERY_REPLICATION.md`.
 
-On the OCA release (2026-11-17). Metacells are AD / normal, after the cap of 1,000 per group and half:
+On the OCA release, with the raw p rule. Metacells are disease / control, after the cap of 1,000 per group and half:
 
-| AD cohort | discovery half | replication half | discovery genes | replicated (up / down) |
-|---|---|---|---|---|
-| microglia | Rexach2024: 243 / 125 | GSE263468, CSF1R_RD_2024: 131 / 44 | 3,980 | 221 (146 / 75) |
-| astrocyte | Rexach2024: 675 / 648 | GSE263468, CSF1R_RD_2024: 487 / 780 | 8,288 | 2,681 (1,133 / 1,548) |
-| glutamatergic neuron | GSE263468: 1,000 / 1,000 | CSF1R_RD_2024, GSE147528, Rexach2024: 1,000 / 1,000 | 6,880 | 2,913 (1,679 / 1,234) |
+| Cohort | Control cells | discovery half | replication half | discovery genes | replicated (up / down) |
+|---|---|---|---|---|---|
+| AD microglia | same cell type | 243 / 125 | 131 / 44 | 5,579 | 840 (397 / 443) |
+| AD astrocyte | same cell type | 675 / 648 | 487 / 780 | 9,125 | 3,252 (1,380 / 1,872) |
+| AD glutamatergic neuron | same cell type | 1,000 / 1,000 | 1,000 / 1,000 | 7,947 | 3,413 (2,004 / 1,409) |
+| PDAC malignant epithelial cell | pancreatic ductal cell | 773 / 296 | 770 / 306 | 13,875 | 11,046 (4,638 / 6,408) |
+| PDAC fibroblast | pancreatic stellate cell | 311 / 44 | 307 / 42 | 10,988 | 8,671 (3,609 / 5,062) |
+| PDAC macrophage | same cell type | 55 / 13 | 55 / 79 | 6,953 | 3,961 (1,710 / 2,251) |
+| LUAD malignant cell | pulmonary alveolar type 2 cell | 1,000 / 1,000 | 28 / 1,000 | 13,985 | 8,048 (6,491 / 1,557) |
+| LUAD fibroblast | same cell type | 87 / 156 | 87 / 39 | 11,165 | 8,442 (2,295 / 6,147) |
+| LUAD macrophage | same cell type | 1,000 / 837 | 153 / 406 | 13,848 | 5,897 (2,588 / 3,309) |
 
-Up and down follow limma's test. The reported `log2_fold_change` (a ratio of group means) has the opposite sign for 9, 360 and 149 of these genes. GSE263468 and CSF1R_RD_2024 come from one lab and share six donors, so the neuron halves are not fully person-disjoint.
+- **AD studies:** the discovery half is Rexach2024 for microglia and astrocytes, and GSE263468 for neurons. GSE263468 and CSF1R_RD_2024 come from one lab and share six donors, so the neuron halves are not fully person-disjoint.
+- **PDAC and LUAD are exploratory.** Their controls come from other studies, so disease and study effects cannot be separated. Study differences replicate along with disease effects, which is one reason so many genes pass.
+- **Direction:** up and down follow limma's test. The reported `log2_fold_change` (a ratio of group means) has the opposite sign for 47, 481 and 194 of the replicated genes in the three AD cohorts.
 
-There are two entry points:
+There are three entry points:
+- **`run_case_studies.py`:** all nine cohorts and the sex-stratified stage of each disease. See *All nine cohorts*.
 - **`run_ad_microglia.py`:** the microglia run described below. It is the agent tool's call.
-- **`run_ad_sex_stratified.py`:** runs all three AD case-study cohorts (microglia, astrocyte, glutamatergic neuron) and draws the female-vs-male four-sector figure. See *Sex-stratified figure*.
+- **`run_ad_sex_stratified.py`:** runs the three AD cohorts and draws the female-vs-male four-sector figure. See *Sex-stratified figure*.
+
+## All nine cohorts
+
+```bash
+OCA=<this checkout>
+PY=/storage3/fs1/fuhai.li/Active/di.huang/cache/miniconda/omnicellagent/bin/python
+
+$OCA/scripts/r_env.sh $PY $OCA/tools/omic_tool_refactor/run_case_studies.py <output_root> [--disease AD PDAC LUAD] [--no-sex]
+```
+
+- **Output:** `<output_root>/<AD|PDAC|LUAD>/`, each with `omic_<cell type>/` folders as described under *Output folder*, `omic_result_<cell type>.json`, and `sex_stratified/`.
+- **Running in parallel:** the diseases do not depend on each other. On the cluster, submit one job per disease with `--disease`, all with the same `<output_root>`.
+- **Restarting:** a cohort whose `omic_result_*.json` says `success` is reused. The reuse does not check which code or data produced it; use a new folder after changing either.
+- **Exit code:** 1 if a cohort or a sex stage failed, with their names.
+- **Cohort options:** `OPTIONS` in the script, the same values as `CASE_STUDY_COHORTS` in `agent/langgraph_agent.py`. Change both together.
+- **Sex stage** (`run_sex_stratified.py`): the model of *Sex-stratified figure*, for each disease. The release records no sex for the 18 PDAC donors of GSE202051; `tools/omic_tools/GSE202051_sex_sidecar.csv` supplies it.
+- **Not included:** the KEGG bubble and cell-count figures by sex in `docs/revision/case-study-revision`, and that folder's file names and layout.
 
 ## Start
 
@@ -93,7 +119,7 @@ The three names are matched against the OmniCellTOSG vocabulary:
 - **Disease names:** both v3 spellings, "Alzheimer's Disease" and "Alzheimer disease", count as one disease. The match ignores letter case, surrounding spaces and a possessive "'s".
 - **Cell-type and organ names:** the match is exact apart from letter case.
 
-The pipeline is verified only for this case study. Some cohorts need options the agent sets but this folder no longer has (see `EXTRACTION.md`): a separate control cell type, metacells without donor IDs, or controls borrowed from other studies.
+The workflow also takes the options the PDAC and LUAD cohorts need (`run_case_studies.OPTIONS`): `control_cell_type`, `disease_cell_label`, `keep_unknown_donor` and `borrow_controls`. The pipeline is meant only for the nine case-study cohorts; `EXTRACTION.md` says what has been verified for each.
 
 ### Data and software it reads
 
@@ -352,7 +378,10 @@ A third run, at 0.25, reused that run's cohort folders and took 40 minutes. It l
 
 | File | Role |
 |---|---|
-| `run_ad_microglia.py` | entry point: the case-study arguments, the call, result post-processing |
+| `run_case_studies.py` | entry point for the nine cohorts and their sex stages |
+| `run_sex_stratified.py` | the sex stage of one finished disease folder (AD, PDAC or LUAD) |
+| `tests/` | tests of the halves and the borrowed controls; run them in a pytest process of their own |
+| `run_ad_microglia.py` | entry point: the AD microglia arguments, the call, result post-processing |
 | `settings.py` | data, code and reference paths; `DATA_SOURCE` (`oca` default, `celltosg`) |
 | `omic_fetch_analysis_workflow.py` | steps 1–8 in order |
 | `donor_sampling.py` | cohort selection as two halves (step 1) |

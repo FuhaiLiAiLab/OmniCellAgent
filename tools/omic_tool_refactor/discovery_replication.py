@@ -126,6 +126,50 @@ def assign_same_study(disease, control, min_metacells):
     return _checked(assignment, groups, min_metacells, design)
 
 
+def assign_across_studies(disease, control, min_metacells):
+    """Halves when disease and control metacells come from different studies.
+
+    Disease: with two or more studies of at least min_metacells metacells and
+    MIN_PERSONS_PER_GROUP persons, the one with the most persons is discovery and the
+    others are replication; otherwise all disease persons are divided, balanced by
+    metacells. Control: a study whose disease metacells all lie in one half follows it;
+    the other control studies are balanced over the halves by metacells, or, with a
+    single control study, its persons are. Disease and study effects are confounded in
+    each half. Arguments and return value as assign_same_study.
+    """
+    groups = {"disease": disease, "control": control}
+    counts = _study_counts(disease)
+    usable = counts.loc[(counts["metacells"] >= min_metacells) & (counts["persons"] >= MIN_PERSONS_PER_GROUP)]
+    if len(usable) >= 2:
+        discovery = _largest(usable, ["persons", "metacells"])
+        halves = {study: "discovery" if study == discovery else "replication" for study in usable.index}
+        disease_half, disease_split = disease["dataset_id"].map(halves), "by_study"
+    else:
+        disease_half, disease_split = _by_person(disease), "by_person"
+        if disease_half is None:
+            return None, {"reason": (f"fewer than {2 * MIN_PERSONS_PER_GROUP} disease persons to divide "
+                                     f"and fewer than two disease studies")}
+
+    placed = disease.assign(_half=disease_half).dropna(subset=["_half"]).groupby("dataset_id")["_half"].unique()
+    fixed = {study: halves[0] for study, halves in placed.items() if len(halves) == 1}
+    sizes = control["dataset_id"].value_counts().to_dict()
+    if len(sizes) >= 2:
+        start = {half: sum(size for study, size in sizes.items() if fixed.get(study) == half) for half in HALVES}
+        free = {study: size for study, size in sizes.items() if study not in fixed}
+        control_half = control["dataset_id"].map(fixed | _balance(free, start))
+        control_split = "by_study"
+    else:
+        control_half, control_split = _by_person(control), "by_person"
+        if control_half is None:
+            return None, {"reason": (f"fewer than {2 * MIN_PERSONS_PER_GROUP} control persons to divide "
+                                     f"and fewer than two control studies")}
+    design = {"route": "controls_from_other_studies", "disease_split": disease_split,
+              "control_split": control_split,
+              "studies_left_out": sorted(str(study) for study in set(counts.index) - set(usable.index))
+              if disease_split == "by_study" else []}
+    return _checked({"disease": disease_half, "control": control_half}, groups, min_metacells, design)
+
+
 def benjamini_hochberg(p_values):
     """Benjamini-Hochberg adjusted p-values, in the input order."""
     p = np.asarray(p_values, dtype=float)

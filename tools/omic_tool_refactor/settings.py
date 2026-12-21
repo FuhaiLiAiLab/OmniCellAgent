@@ -22,3 +22,6 @@ KEGG_SCRIPT = str(Path(__file__).resolve().with_name("kegg_simple.R"))
 # identical in bb92fab); read in place rather than copied
 HGNC_REFERENCE = str(Path(__file__).resolve().parent.parent / "omic_tools" / "reference"
                      / "hgnc_protein_coding.tsv")
+# Donor sex of the PDAC study GSE202051, which the OCA release does not record (Hwang et al. 2022,
+# Suppl. Table 1); read in place rather than copied
+PDAC_SEX_SIDECAR = str(Path(__file__).resolve().parent.parent / "omic_tools" / "GSE202051_sex_sidecar.csv")

@@ -2,7 +2,7 @@
 
 **The question:** is a gene that differs between AD and normal metacells in one set of people also different in another set of people? A gene is reported only if both sets agree.
 
-The code is the agent's (`omic-discovery-replication`, commit `0ca1d45`). This folder runs it for the AD cohorts (`run_ad_microglia.py`, `run_ad_sex_stratified.py`); `EXTRACTION.md` lists what was trimmed.
+The code is the agent's (`omic-discovery-replication`, commit `0ca1d45`). This folder runs it for the AD, PDAC and LUAD cohorts (`run_case_studies.py`; AD alone also with `run_ad_microglia.py` and `run_ad_sex_stratified.py`). The text says AD; for the tumors, read the disease instead. `EXTRACTION.md` lists what was trimmed.
 
 ## 1. Split the cohort into two halves that share no person
 
@@ -12,7 +12,11 @@ The code is the agent's (`omic-discovery-replication`, commit `0ca1d45`). This f
 - **Usable study:** at least 10 metacells and 2 persons in *each* group (AD and normal). Studies that hold only one group, or too little, are left out (recorded as `studies_left_out`).
 - **Two or more usable studies** (route `same_study_split_by_study`): the usable study with the most persons in its smaller group is the **discovery half**; every other usable study together is the **replication half**. Halves differ by study, so they also differ in lab, protocol and donors.
 - **Exactly one usable study** (route `same_study_split_by_person`): its persons are divided between the halves, separately for AD and normal, balancing metacell counts (needs at least 4 persons per group).
-- **No usable study:** no analysis. The result says why (`message`).
+- **No usable study:** no analysis, unless `borrow_controls` is set. The result says why (`message`).
+- **Controls from other studies** (`borrow_controls`, PDAC and LUAD; route `controls_from_other_studies`, `discovery_replication.assign_across_studies`): used only when the rules above give no two halves.
+  - Disease: split by study when two or more studies have at least 10 metacells and 2 persons, otherwise by person.
+  - Controls: each study goes to one half, balancing metacells. Only controls with a recorded adult stage are used. Repeated copies of a donor are dropped, as are donors whose copies disagree on the disease.
+  - The DE model has no `dataset` term, so study differences cannot be separated from disease effects. These results are exploratory.
 - **Each group of each half:** at least 10 metacells and 2 persons, at most 1,000 metacells (one per donor first, then further rounds, seed 42).
 - **Record:** `donor_sampling.json` (`design`: route, studies and counts per half), and the `analysis_half` column of `selected_metacells.tsv` (OCA release) or `labels.csv` (OmniCellTOSG).
 
