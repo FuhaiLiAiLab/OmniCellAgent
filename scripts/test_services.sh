@@ -89,16 +89,10 @@ if test_service "Query Endpoint" "http://localhost:8000/query" "POST" "$test_que
 fi
 echo ""
 
-# 3. GRetriever Service (port 8001)
-echo "3. GRetriever Service (port 8001)"
+# 3. The KG agent needs a readable PrimeKG database, no Llama API.
+echo "3. PrimeKG read access"
 ((total++))
-if test_service "Health Check" "http://localhost:8001/health"; then
-    ((passed++))
-fi
-((total++))
-echo "  (Note: GRetriever loads large models and may take 60+ seconds on first query)"
-gretriever_query='{"query": "Alzheimer disease treatment", "max_nodes": 10, "include_description": false}'
-if test_service "Query Endpoint" "http://localhost:8001/query" "POST" "$gretriever_query" 120; then
+if (cd "$PROJECT_ROOT" && "${PYTHON:-python}" -c 'from agent.primekg import lookup; assert lookup(["APOE"])["resolved"]'); then
     ((passed++))
 fi
 echo ""

@@ -14,10 +14,14 @@
 #   interaction = (disease effect in males) - (disease effect in females),
 # the formal test of a sex-dependent disease response.
 #
-# Usage: Rscript sex_stratified_de.R <cohort_dir> <out_dir> [abs_log2FC]
+# Usage: Rscript sex_stratified_de.R <cohort_dir> <out_dir> [abs_log2FC] [cores]
 # Writes merged_de.csv (the plot script's input), sex_disease_interaction.csv (all contrasts)
 # and summary.json. abs_log2FC (default 0.5) is the figure's |log2FC| cutoff; it only sets the
 # category counts in summary.json, so pass the value given to the plot script's --lfc-threshold.
+# cores (default: the CPUs this job may use, from `nproc`) runs duplicateCorrelation, almost all of
+# the run time, on that many forked workers; the result equals the serial call's (see
+# duplicate_correlation_parallel). Start R with MKL_NUM_THREADS=1 when cores > 1, so the workers'
+# BLAS does not start threads of its own (run_ad_sex_stratified.py does).
 
 suppressPackageStartupMessages({ library(data.table); library(limma) })
 
@@ -72,7 +76,38 @@ read_cohort <- function(cohort_dir) {
   list(expr = expr, meta = meta)
 }
 
-fit_joint_model <- function(expr, meta) {
+job_cores <- function() {
+  # CPUs this process may use: nproc reads the affinity mask a Slurm job sets, where detectCores()
+  # would count the whole machine. GNU nproc also obeys OMP_NUM_THREADS / OMP_THREAD_LIMIT, which
+  # cap BLAS threads, not this job's CPUs, so they are unset for the call.
+  n <- suppressWarnings(as.integer(tryCatch(
+    system2("env", c("-u", "OMP_NUM_THREADS", "-u", "OMP_THREAD_LIMIT", "nproc"), stdout = TRUE),
+    error = function(e) NA)))
+  if (length(n) != 1L || is.na(n) || n < 1L) 1L else n
+}
+
+# limma::duplicateCorrelation over chunks of genes on `cores` forked workers. Each gene's mixed-model
+# fit is independent, and limma clamps each gene's correlation with limits that depend only on the
+# samples (the largest block), so the per-gene values equal one serial call's. The consensus is
+# limma's own last step, tanh(trimmed mean of atanh(rho)), over all genes.
+duplicate_correlation_parallel <- function(expr, design, block, cores, trim = 0.15) {
+  if (cores <= 1L || nrow(expr) < 2L * cores) {
+    return(duplicateCorrelation(expr, design, block = block, trim = trim))
+  }
+  rows <- seq_len(nrow(expr))
+  chunks <- split(rows, cut(rows, breaks = cores * 4L, labels = FALSE))
+  parts <- parallel::mclapply(chunks, function(i) {
+    duplicateCorrelation(expr[i, , drop = FALSE], design, block = block, trim = trim)$atanh.correlations
+  }, mc.cores = cores, mc.preschedule = FALSE)
+  failed <- vapply(parts, function(p) inherits(p, "try-error") || is.null(p), logical(1))
+  if (any(failed)) stop("duplicateCorrelation failed in ", sum(failed), " of ", length(parts), " gene chunks.")
+  arho <- unlist(parts, use.names = FALSE)
+  if (length(arho) != nrow(expr)) stop("Gene chunks returned ", length(arho), " correlations for ", nrow(expr), " genes.")
+  mrho <- tanh(mean(arho, trim = trim, na.rm = TRUE))
+  list(consensus.correlation = mrho, cor = mrho, atanh.correlations = arho)
+}
+
+fit_joint_model <- function(expr, meta, cores = 1L) {
   group <- factor(paste(meta$status, meta$sex, sep = "."), levels = GROUPS)
   dataset <- droplevels(factor(meta$dataset))
   formula <- "~ 0 + group + dataset"
@@ -84,9 +119,12 @@ fit_joint_model <- function(expr, meta) {
   }
   colnames(design)[seq_along(GROUPS)] <- GROUPS
   colnames(design) <- make.names(colnames(design), unique = TRUE)
-  corfit <- duplicateCorrelation(expr, design, block = meta$donor)
+  started <- Sys.time()
+  corfit <- duplicate_correlation_parallel(expr, design, meta$donor, cores)
   rho <- corfit$consensus.correlation
   if (!is.finite(rho)) stop("duplicateCorrelation returned a non-finite consensus.")
+  message(sprintf("duplicateCorrelation: %d genes on %d cores, %.1f min", nrow(expr), cores,
+                  as.numeric(difftime(Sys.time(), started, units = "mins"))))
   message(sprintf("DE model: %s, donor block, consensus within-donor correlation = %.3f", formula, rho))
   fit <- lmFit(expr, design, block = meta$donor, correlation = rho)
   cm <- makeContrasts(
@@ -106,11 +144,13 @@ fit_joint_model <- function(expr, meta) {
 }
 
 main <- function(args) {
-  if (!length(args) %in% c(2L, 3L)) stop("Usage: Rscript sex_stratified_de.R <cohort_dir> <out_dir> [abs_log2FC]")
-  if (length(args) == 3L) {
+  if (!length(args) %in% 2:4) stop("Usage: Rscript sex_stratified_de.R <cohort_dir> <out_dir> [abs_log2FC] [cores]")
+  if (length(args) >= 3L) {
     LFC_THR <- suppressWarnings(as.numeric(args[3]))
     if (!is.finite(LFC_THR) || LFC_THR <= 0) stop("abs_log2FC must be a positive number.")
   }
+  cores <- if (length(args) == 4L) suppressWarnings(as.integer(args[4])) else job_cores()
+  if (is.na(cores) || cores < 1L) stop("cores must be a positive integer.")
   dir.create(args[2], showWarnings = FALSE, recursive = TRUE)
   cohort <- read_cohort(args[1])
   keep <- cohort$meta$sex %in% c("female", "male")
@@ -123,7 +163,7 @@ main <- function(args) {
   print(groups, row.names = FALSE)
   if (any(groups$metacells < 2L)) stop("Each status x sex group needs at least two metacells.")
 
-  model <- fit_joint_model(expr, meta)
+  model <- fit_joint_model(expr, meta, cores)
   out <- model$table
   fwrite(out[order(out$interaction_P), ], file.path(args[2], "sex_disease_interaction.csv"))
   merged <- data.frame(gene = out$Gene,

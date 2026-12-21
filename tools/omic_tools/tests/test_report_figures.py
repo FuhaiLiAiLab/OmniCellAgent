@@ -26,34 +26,85 @@ def _run(cell_type, disease="Alzheimer's disease", **extra):
 
 
 def _write_sex_model_inputs(session_dir, cell_type):
+    """A finished discovery and replication cohort folder: both halves' inputs and the summary."""
     folder = session_dir / agent_module.cohort_folder_name(cell_type)
-    folder.mkdir(parents=True, exist_ok=True)
-    for name in ("foranalysis_combined_normal_df_AD.csv", "foranalysis_combined_disease_df_AD.csv",
-                 "de_covariates_AD.csv", "labels.csv"):
-        (folder / name).write_text("x\n")
+    for half in ("discovery", "."):
+        (folder / half).mkdir(parents=True, exist_ok=True)
+        for name in ("foranalysis_combined_normal_df_AD.csv", "foranalysis_combined_disease_df_AD.csv",
+                     "de_covariates_AD.csv"):
+            (folder / half / name).write_text("x\n")
+    (folder / "differential_expression").mkdir(exist_ok=True)
+    (folder / "differential_expression" / "discovery_replication_summary.json").write_text("{}")
 
 
 def test_sex_stage_starts_only_when_all_three_ad_cohorts_are_done(tmp_path):
     for cell_type in AD_CELL_TYPES:
         _write_sex_model_inputs(tmp_path, cell_type)
-    runs = [_run(cell_type) for cell_type in AD_CELL_TYPES]
+    runs = [_run(cell_type, discovery_replication={"route": "same_study_split_by_study"})
+            for cell_type in AD_CELL_TYPES]
     assert agent_module.ad_sex_stage_ready(str(tmp_path), runs)
     # "Alzheimer's Disease" (planner spelling) is the same disease
     assert agent_module.ad_sex_stage_ready(str(tmp_path), [_run(c, "Alzheimer's Disease") for c in AD_CELL_TYPES])
     assert not agent_module.ad_sex_stage_ready(str(tmp_path), runs[:2])
     assert not agent_module.ad_sex_stage_ready(str(tmp_path), runs[:2] + [_run(AD_CELL_TYPES[2], de_success=False)])
     assert not agent_module.ad_sex_stage_ready(str(tmp_path), [_run(c, "lung adenocarcinoma") for c in AD_CELL_TYPES])
-    os.remove(tmp_path / agent_module.cohort_folder_name(AD_CELL_TYPES[0]) / "labels.csv")
+    # A cohort whose discovery half is missing is not finished
+    os.remove(tmp_path / agent_module.cohort_folder_name(AD_CELL_TYPES[0]) / "discovery" / "de_covariates_AD.csv")
     assert not agent_module.ad_sex_stage_ready(str(tmp_path), runs)
+
+
+def test_sex_stage_colors_at_0_15():
+    assert agent_module.ad_sex_stage.LFC_THRESHOLD == 0.15
+
+
+def test_discovery_replication_figure_reaches_the_reporter(tmp_path):
+    figure = tmp_path / "omic_astrocyte" / "discovery_replication" / "discovery_vs_replication_log2fc.png"
+    figure.parent.mkdir(parents=True)
+    figure.write_bytes(b"png")
+    record = {"figure": str(figure), "p_value_threshold": 0.05, "tested_genes": 100, "discovery_genes": 40,
+              "discovery_genes_tested_in_replication": 39, "same_direction": 30,
+              "opposite_direction_significant": 3, "replicated_genes": 12, "replicated_up": 7,
+              "replicated_down": 5, "pearson_r_discovery_genes": 0.4, "discovery_genes_plotted": 39,
+              "pearson_r_all_genes": 0.21, "genes_plotted": 98}
+    runs = [_run("astrocyte", discovery_replication=record), _run("microglial cell")]
+    facts = agent_module.read_discovery_replication_facts(str(tmp_path), runs)
+    assert [f["figure"] for f in facts] == ["omic_astrocyte/discovery_replication/discovery_vs_replication_log2fc.png"]
+    text = prompts.discovery_replication_section(facts)
+    assert "over the 39 discovery genes: 0.40" in text and "over all 98 genes tested in both halves: 0.21" in text
+    assert "12 replicated (p < 0.05 there too): 7 up, 5 down; 3 reached p < 0.05 in the opposite direction" in text
+    assert prompts.discovery_replication_section([]) == ""
+    lines = "\n".join(prompts.discovery_replication_lines({**record, "route": "same_study_split_by_study"}))
+    assert "p < 0.05 in the discovery half" in lines and "FDR" not in lines
+
+
+def test_half_sizes_are_the_metacells_analysed():
+    record = {"route": "same_study_split_by_study", "p_value_threshold": 0.05, "tested_genes": 100,
+              "discovery_genes": 40, "discovery_genes_tested_in_replication": 39, "same_direction": 30,
+              "replicated_genes": 12, "replicated_up": 7, "replicated_down": 5,
+              "halves": {"discovery": {
+                  "disease": {"studies": ["S1"], "metacells": 1000, "persons": 30,
+                              "metacells_available": 8076, "persons_available": 31},
+                  "control": {"studies": ["S1", "S2"], "metacells": 125, "persons": 9,
+                              "metacells_available": 125, "persons_available": 9}}}}
+    lines = "\n".join(prompts.discovery_replication_lines(record))
+    assert ("discovery half: disease 1,000 metacells analysed (sampled from 8,076) from 30 persons in 1 study; "
+            "control 125 metacells from 9 persons in 2 studies") in lines
+    # A record written before the analysed counts existed reads as before
+    old = {**record, "halves": {"discovery": {"disease": {"studies": ["S1"], "metacells": 8076, "persons": 31}}}}
+    assert "discovery half: disease 8,076 metacells from 31 persons in 1 study" in "\n".join(
+        prompts.discovery_replication_lines(old))
 
 
 def test_volcano_numbers_follow_the_plot(tmp_path):
     folder = tmp_path / "omic_microglial_cell" / "casestudy_R"
     folder.mkdir(parents=True)
     (folder / "DE_results_volcano.png").write_bytes(b"png")
+    # The plot colors by raw P.Value; adj.P.Val would give other counts
     pd.DataFrame({"Gene": ["A", "B", "C", "D", "E"], "logFC": [0.4, 0.1, -0.2, -0.9, 2.0],
-                  "adj.P.Val": [1e-9, 0.01, 0.04, 0.2, 0.5]}).to_csv(folder / "DE_results_table.csv", index=False)
-    pd.DataFrame({"gene_symbol": ["A", "C"], "logFC": [0.4, -0.2], "adj.P.Val": [1e-9, 0.04],
+                  "P.Value": [1e-9, 0.01, 0.04, 0.2, 0.5],
+                  "adj.P.Val": [1e-8, 0.2, 0.2, 0.5, 0.5]}).to_csv(folder / "DE_results_table.csv", index=False)
+    pd.DataFrame({"gene_symbol": ["A", "C"], "logFC": [0.4, -0.2], "P.Value": [1e-9, 0.04],
+                  "adj.P.Val": [1e-8, 0.2],
                   "status": ["Up", "Down"]}).to_csv(folder / "DE_results_panel_A_labeled_genes.csv", index=False)
     runs = [_run("microglial cell"), _run("astrocyte"), _run("microglial cell", label="gender")]
     facts = agent_module.read_volcano_facts(str(tmp_path), runs)
@@ -64,7 +115,7 @@ def test_volcano_numbers_follow_the_plot(tmp_path):
     assert volcano["max_abs_log2fc"] == pytest.approx(0.4)
     assert "evidence in" in volcano["label_rule"]  # AD labels come from the curated AD gene list
     text = prompts.volcano_section(facts)
-    assert "FDR < 0.05: 2 up and 1 down" in text and "A (+0.40, FDR 1e-09, up)" in text
+    assert "p < 0.05: 2 up and 1 down" in text and "A (+0.40, p 1e-09, up)" in text
     assert prompts.volcano_section([]) == ""
 
 

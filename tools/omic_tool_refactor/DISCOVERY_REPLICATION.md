@@ -28,29 +28,34 @@ The code is the agent's (`omic-discovery-replication`, commit `0ca1d45`). This f
 
 `discovery_replication.replicate`
 
-1. **Discovery genes:** FDR < 0.05 in the discovery half (FDR over all tested genes).
+1. **Discovery genes:** raw **p < 0.05** in the discovery half.
 2. **Replicated genes:** a discovery gene that, in the replication half,
    - changes in the **same direction** (sign of limma's t), and
-   - has **FDR < 0.05**, with the FDR computed **over the discovery genes only**, not over the whole genome.
+   - has raw **p < 0.05**.
 3. A discovery gene the replication half could not test (no variance there) is not replicated.
 
-So the result is not "the overlap of two genome-wide gene lists". The second half only has to confirm the first half's genes, which is why its FDR counts only those tests. This is the usual two-stage design.
+This is the same set as taking each half's up and down lists at p < 0.05 and intersecting up with up and down with down (Bogomolov & Heller 2023, *Statistical Science* 38(4), §2: replicable when the larger of the two p-values is at most α and both effects point the same way). **No multiple-testing correction is applied across genes.** The FDR columns (`discovery_FDR`, `replication_FDR`) are kept for reference only. `opposite_direction_significant` in the summary counts discovery genes that reach p < 0.05 in the replication half in the opposite direction: genes without a real effect pass in either direction about equally often, so it is a rough yardstick for the replicated count.
+
+Changed on 2026-11-19 from the earlier rule (discovery FDR < 0.05 over all tested genes, then replication FDR < 0.05 over the discovery genes only), following the teammate's branch `lyifei/dr-pvalue-overlap` (1f0a64f).
+
+**Figure:** `discovery_replication_plot.py` draws `discovery_replication/discovery_vs_replication_log2fc.{png,pdf}`: each gene tested in both halves, limma's log2FC (`logFC_limma`) in the discovery half (x) against the replication half (y); grey other genes, light blue discovery genes that did not replicate, dark blue replicated. The title gives Pearson r over the discovery genes; `pearson_r_discovery_genes` and `pearson_r_all_genes` are in the summary. limma's estimate is used because the reported mean-ratio log2FC is infinite when one group mean is 0.
 
 ## 4. What lands in the cohort folder (what downstream reads)
 
 | Where | What it holds |
 |---|---|
-| `differential_expression/significant_genes_by_fdr.csv`, `_by_fc`, `significant_upregulated_genes.csv`, `significant_downregulated_genes.csv` | **Replicated genes only**, same seven columns as before (`Name, log2_fold_change, effect_size, p_value, FDR, is_significant, abs_log2_fc`). Values are the replication half's; `FDR` is the replication FDR over the discovery genes; up/down follow limma's direction. |
+| `differential_expression/significant_genes_by_fdr.csv`, `_by_fc`, `significant_upregulated_genes.csv`, `significant_downregulated_genes.csv` | **Replicated genes only**, same seven columns as before (`Name, log2_fold_change, effect_size, p_value, FDR, is_significant, abs_log2_fc`). Values are the replication half's; `FDR` is the replication FDR over the discovery genes, **for reference only** (it no longer selects genes); up/down follow limma's direction. Every list is ordered by the replication half's p-value and cut at 1,000 genes, including `significant_genes_by_fdr` (name kept for downstream readers); `_by_fc` is ordered by \|log2 fold change\|. |
 | `differential_expression/discovery_replication_genes.csv` | Every discovery gene with both halves' fold change, p and FDR, `same_direction` and `replicated` |
-| `differential_expression/discovery_replication_summary.json` | The counts: tested, discovery, same direction, replicated (up/down) |
+| `differential_expression/discovery_replication_summary.json` | The counts: tested, discovery, same direction, opposite direction at p < 0.05, replicated (up/down); the two Pearson r of the figure |
+| `discovery_replication/discovery_vs_replication_log2fc.{png,pdf}` | The discovery against replication fold-change figure |
 | `discovery/` | The discovery half's DE inputs, `casestudy_R/` and genome-wide `differential_expression/` tables |
 | `replication/differential_expression/` | The replication half's genome-wide tables |
-| top-level `foranalysis_*.csv`, `de_covariates_*.csv`, `casestudy_R/` | The replication half's inputs and limma state. The volcano, PCA and correlation figures therefore show the **replication half**; the volcano labels only replicated genes on the curated AD list. |
+| top-level `foranalysis_*.csv`, `de_covariates_*.csv`, `casestudy_R/` | The replication half's inputs and limma state. The volcano, PCA and correlation figures therefore show the **replication half**; the volcano's y axis and colours use the raw p-value (line at p = 0.05), and it labels only replicated genes on the curated AD list. |
 | `enrichment_results/`, `plots/` | Enrichr and pathway plots of the replicated genes (all / up / down) |
-| `omic_result.json` | `discovery_replication` (route, halves, counts); `top_genes_by_fdr` = replicated genes, each with `direction`, `discovery_log2_fold_change`, `discovery_FDR` |
+| `omic_result.json` | `discovery_replication` (route, halves, counts, correlations, `figure`); `top_genes_by_fdr` = replicated genes ordered by replication p-value, each with `direction`, `discovery_log2_fold_change`, `discovery_p_value`, `discovery_FDR` |
 
 **Changed for downstream readers:** the top-level `differential_expression/` no longer has `unpaired_differential_expression_results.csv` (the genome-wide table of all tested genes). A reader that needs it must take it from `replication/differential_expression/` or `discovery/differential_expression/`. Readers of the four `significant_*` files get the replicated genes in the old format.
 
 ## 5. Sex-stratified figure
 
-`run_ad_sex_stratified.py` fits the sex × disease model to **both halves together** (the metacells the analysis used), rebuilt from the two halves' files into `sex_stratified/<cell type>/inputs/`. Its coloured genes are **not** filtered by replication. The agent has no sex stage after a discovery and replication run; this is the mini's own step.
+`run_ad_sex_stratified.py` fits the sex × disease model to **both halves together** (the metacells the analysis used), rebuilt from the two halves' files into `sex_stratified/<cell type>/inputs/`. Its coloured genes (FDR < 0.05 and |log2FC| ≥ 0.15 in a sex) are **not** filtered by replication. The agent runs the same stage (`tools/omic_tools/run_ad_sex_stratified.py`, identical code) once its three AD cohorts are done.

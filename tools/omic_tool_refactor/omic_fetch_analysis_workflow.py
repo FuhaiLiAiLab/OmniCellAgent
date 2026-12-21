@@ -25,6 +25,7 @@ from omic_analysis_components import omic_analysis_discovery_replication, Enrich
 from cohort_diagnostics import compute_cohort_diagnostics, format_diagnostics_text
 from celltosg_runtime_adapter import writable_celltosg_root
 from donor_sampling import DEFAULT_SAMPLE_SIZE, disease_key, sample_discovery_replication
+from discovery_replication import analysed_halves
 import oca_metacell_loader as oca
 from query_value_lists import save_query_value_lists
 from subprocess_r import run_r_script
@@ -697,8 +698,12 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None, se
                     )
                     discovery_replication_record = {
                         **{key: sampling_record.get("design", {}).get(key)
-                           for key in ("route", "disease_split", "control_split", "halves")},
-                        **data_and_analysis_dict["discovery_replication"]}
+                           for key in ("route", "disease_split", "control_split")},
+                        # Metacells and persons analysed per half (fewer than the design's when sampled down)
+                        "halves": analysed_halves(sampling_record),
+                        **data_and_analysis_dict["discovery_replication"],
+                        # discovery_replication/discovery_vs_replication_log2fc.png (None if not drawn)
+                        "figure": data_and_analysis_dict.get("discovery_replication_figure")}
                     analysis_success = True
                     de_success = True
                     enrichment_success = data_and_analysis_dict["enrichment_success"]
@@ -739,6 +744,7 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None, se
                                 row = both.loc[gene["gene_name"]]
                                 gene["direction"] = str(row["direction"])
                                 gene["discovery_log2_fold_change"] = float(row["discovery_log2_fold_change"])
+                                gene["discovery_p_value"] = float(row["discovery_p_value"])
                                 gene["discovery_FDR"] = float(row["discovery_FDR"])
                         print(f"[DE] Top {len(top_genes_by_fdr)} genes by FDR: {[g['gene_name'] for g in top_genes_by_fdr[:5]]}...")
 

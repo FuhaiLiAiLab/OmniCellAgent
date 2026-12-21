@@ -30,6 +30,7 @@ from cohort_diagnostics import compute_cohort_diagnostics, format_diagnostics_te
 from celltosg_runtime_adapter import HGNC_PROTEIN_CODING_REFERENCE, writable_celltosg_root
 from donor_sampling import (DEFAULT_SAMPLE_SIZE, disease_key, sample_discovery_replication,
                             sample_known_donor_cohort)
+from discovery_replication import analysed_halves
 import oca_metacell_loader as oca
 from query_value_lists import save_query_value_lists
 from subprocess_r import run_r_script
@@ -787,6 +788,62 @@ def compute_top_genes(X, top_k=100):
 # Fixed number of top genes to return
 TOP_K_GENES = 20
 
+# Optional rule for the genes handed on (off unless this variable is "1"): a replicated gene without
+# a single count in the disease group of both halves is not handed on. Its mean-ratio fold change is
+# minus infinity, and where the disease profiles come from one study it is a gene that study did not
+# report. The rule changes only top_genes_by_fdr; every result file keeps the gene.
+HANDOVER_REQUIRE_DISEASE_COUNTS = "OCA_HANDOVER_REQUIRE_DISEASE_COUNTS"
+GENES_NOT_HANDED_ON_FILE = "genes_not_handed_on.csv"
+
+
+def genes_without_disease_counts(both):
+    """Genes of discovery_replication_genes.csv (indexed by Gene) whose mean-ratio fold change is
+    minus infinity in both halves: no disease sample of the cohort has a count."""
+    absent = np.isneginf(both["discovery_log2_fold_change"]) & np.isneginf(both["replication_log2_fold_change"])
+    return set(both.index[absent])
+
+
+def handover_genes(gene_file, replicated, require_disease_counts=None):
+    """The first TOP_K_GENES genes of significant_genes_by_fdr.csv with their statistics: the genes
+    handed to the later agents. For replicated genes the statistics are the replication half's, and
+    the tested direction and the discovery half's statistics are added. With require_disease_counts
+    (default: the HANDOVER_REQUIRE_DISEASE_COUNTS variable), genes without disease counts are skipped
+    and written, with the rank they had, to GENES_NOT_HANDED_ON_FILE beside gene_file."""
+    if require_disease_counts is None:
+        require_disease_counts = os.getenv(HANDOVER_REQUIRE_DISEASE_COUNTS) == "1"
+    gene_df = read_de_results(gene_file)
+    both = None
+    if replicated and (require_disease_counts or len(gene_df)):
+        both = pd.read_csv(os.path.join(os.path.dirname(gene_file),
+                                        "discovery_replication_genes.csv")).set_index("Gene")
+    if require_disease_counts and both is not None:
+        absent = gene_df["Name"].astype(str).isin(genes_without_disease_counts(both))
+        skipped = gene_df[absent].copy()
+        skipped.insert(0, "rank", skipped.index + 1)
+        skipped.to_csv(os.path.join(os.path.dirname(gene_file), GENES_NOT_HANDED_ON_FILE), index=False)
+        gene_df = gene_df[~absent].reset_index(drop=True)
+    top_genes = []
+    for idx, row in gene_df.head(TOP_K_GENES).iterrows():
+        top_genes.append({
+            "rank": idx + 1,
+            "gene_name": str(row['Name']),
+            "log2_fold_change": float(row['log2_fold_change']) if 'log2_fold_change' in row else None,
+            "FDR": float(row['FDR']) if 'FDR' in row else None,
+            "p_value": float(row['p_value']) if 'p_value' in row else None,
+            "effect_size": float(row['effect_size']) if 'effect_size' in row else None,
+        })
+    if replicated and top_genes:
+        # Replicated genes: the statistics above are the replication half's. Add the tested
+        # direction (limma's, which the mean-ratio fold change can contradict) and the discovery
+        # half's statistics.
+        for gene in top_genes:
+            row = both.loc[gene["gene_name"]]
+            gene["direction"] = str(row["direction"])
+            gene["discovery_log2_fold_change"] = float(row["discovery_log2_fold_change"])
+            gene["discovery_p_value"] = float(row["discovery_p_value"])
+            gene["discovery_FDR"] = float(row["discovery_FDR"])
+    return top_genes
+
 def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
                                  tissue=None, gender=None, control_cell_type=None,
                                  disease_cell_label=None, session_dir=None,
@@ -1161,8 +1218,12 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
                             comparison_name, half_data, **analysis_options)
                         discovery_replication_record = {
                             **{key: sampling_record.get("design", {}).get(key)
-                               for key in ("route", "disease_split", "control_split", "halves")},
-                            **data_and_analysis_dict["discovery_replication"]}
+                               for key in ("route", "disease_split", "control_split")},
+                            # Metacells and persons analysed per half (fewer than the design's when sampled down)
+                            "halves": analysed_halves(sampling_record),
+                            **data_and_analysis_dict["discovery_replication"],
+                            # discovery_replication/discovery_vs_replication_log2fc.png (None if not drawn)
+                            "figure": data_and_analysis_dict.get("discovery_replication_figure")}
                     else:
                         data_and_analysis_dict = omic_analysis(comparison_name, data_dict, **analysis_options)
                     analysis_success = True
@@ -1183,29 +1244,7 @@ def omic_fetch_analysis_workflow(*, disease=None, cell_type=None, organ=None,
                         "significant_genes_by_fdr.csv"
                     )
                     if os.path.exists(gene_file):
-                        gene_df = read_de_results(gene_file)
-                        # Store full statistics for top genes
-                        top_genes_by_fdr = []
-                        for idx, row in gene_df.head(TOP_K_GENES).iterrows():
-                            top_genes_by_fdr.append({
-                                "rank": idx + 1,
-                                "gene_name": str(row['Name']),
-                                "log2_fold_change": float(row['log2_fold_change']) if 'log2_fold_change' in row else None,
-                                "FDR": float(row['FDR']) if 'FDR' in row else None,
-                                "p_value": float(row['p_value']) if 'p_value' in row else None,
-                                "effect_size": float(row['effect_size']) if 'effect_size' in row else None,
-                            })
-                        if halves is not None and top_genes_by_fdr:
-                            # Replicated genes: the statistics above are the replication half's. Add the
-                            # tested direction (limma's, which the mean-ratio fold change can contradict)
-                            # and the discovery half's statistics.
-                            both = pd.read_csv(os.path.join(os.path.dirname(gene_file),
-                                                            "discovery_replication_genes.csv")).set_index("Gene")
-                            for gene in top_genes_by_fdr:
-                                row = both.loc[gene["gene_name"]]
-                                gene["direction"] = str(row["direction"])
-                                gene["discovery_log2_fold_change"] = float(row["discovery_log2_fold_change"])
-                                gene["discovery_FDR"] = float(row["discovery_FDR"])
+                        top_genes_by_fdr = handover_genes(gene_file, replicated=halves is not None)
                         print(f"[DE] Top {len(top_genes_by_fdr)} genes by FDR: {[g['gene_name'] for g in top_genes_by_fdr[:5]]}...")
 
                     # Significant Enrichr terms of the up and down lists, so the agents report the

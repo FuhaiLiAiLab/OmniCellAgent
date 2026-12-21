@@ -63,8 +63,8 @@ from tools.google_search_tools.google_search_w3m import google_search, web_searc
 # Lite PubMed search (no PDF download, just metadata + abstracts)
 from langchain_community.tools.pubmed.tool import PubmedQueryRun
 from langchain_community.utilities.pubmed import PubMedAPIWrapper
-from tools.scientist_rag_tools.scientist_tool import query_expert_kb, get_available_experts, get_built_experts, get_rag_ready_experts
-from tools.gretriever_tools.gretriever_client import gretriever_tool
+from tools.scientist_rag_tools.scientist_tool import query_expert_kb, get_available_experts, get_built_experts
+from agent import primekg, panel_evidence, report_evidence
 
 # Add omic_tools to path for proper imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tools', 'omic_tools'))
@@ -76,6 +76,7 @@ from tools.omic_tools.cell_type_lookup import (LOOKUP_COLUMNS, available_cell_ty
 from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 import run_ad_sex_stratified as ad_sex_stage
+import run_sex_stratified as sex_stage
 from donor_sampling import disease_key
 from omic_analysis_components import VOLCANO_LABEL_GENES
 
@@ -271,11 +272,13 @@ def omic_analysis_tool(
             - `data_type`: always "single-cell RNA-seq (scRNA-seq) cohort"
             - `sample_unit`: what `num_samples` counts (metacells)
             - `top_genes_by_fdr`: the differentially expressed genes with lowest FDR;
-              for label="disease" the replicated genes, with the replication
-              half's fold change and its FDR among the discovery genes
+              for label="disease" the replicated genes (p < 0.05 in both halves,
+              same direction) ranked by the replication half's p-value, with the
+              replication half's fold change and p-value and the discovery half's
             - `discovery_replication`: for label="disease", how the two halves
               were formed (`route`), each half's studies, metacells and persons
-              per group, and the numbers of tested, discovery and replicated genes
+              per group, the numbers of tested, discovery and replicated genes,
+              and the correlation of the two halves' fold changes
             - `enrichment_top_terms`: significant Enrichr terms (adjusted p < 0.05)
               of the up- and down-regulated lists, per library; an empty list
               means no term of that library was significant
@@ -974,31 +977,12 @@ async def scientist_rag_tool(query: str, expert: str = "NeuroscienceExpert") -> 
 
 @tool
 async def biomarker_kg_tool(query: str) -> str:
-    """
-    Query the PrimeKG knowledge graph for biomedical concepts and relationships.
-    
-    Args:
-        query: Query about biological processes and relationships
-        
-    Returns:
-        Knowledge graph results
-    """
-    try:
-        result = str(await gretriever_tool(query))
-    except Exception as e:
-        result = f"Error in KG query: {str(e)}"
-    _log_kg_call(query, result)
-    return result
-
-
-def _log_kg_call(query: str, result: str) -> None:
-    """Append one knowledge-graph call to <session_dir>/kg_calls.jsonl (tools/logs/gr.json keeps only the last)."""
-    try:
-        with open(os.path.join(get_current_session_dir(), "kg_calls.jsonl"), "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"timestamp": datetime.now().isoformat(timespec="seconds"),
-                                     "query": query, "result": result}, ensure_ascii=False) + "\n")
-    except OSError as error:
-        print(f"[KG] Could not log the call: {error}")
+    """Read direct PrimeKG relationships. Supply exact uppercase gene symbols."""
+    result = await primekg.BioMarkerKGAgent().execute(query)
+    primekg.log_calls(get_current_session_dir(), result.get("tool_outputs", []))
+    if not result["success"]:
+        return "Error: " + result["error"]
+    return result["result"]
 
 
 # ==============================================================================
@@ -1109,6 +1093,72 @@ async def stream_long_reply(llm, messages, label: str):
     if cut_off:
         print(f"⚠️ The {label} stopped at the model's output cap (finish_reason {finish_reason}); its end is missing")
     return response, cut_off
+
+
+# A reply that stops at the output cap is continued: the model is shown what it wrote, up to the last
+# complete line, and asked for the rest. Each continuation has the full output cap again, so a report
+# is complete after one continuation unless it is several times longer than any written so far; the
+# limit only stops a reply that never ends. A reply that fits in one call is not affected.
+MAX_CONTINUATIONS = 3
+# How often the planner is asked again when its reply holds no task at all
+MAX_EMPTY_PLAN_REPLIES = 2
+CONTINUE_PROMPT = (
+    "Your reply above stopped at the output limit before it was finished. Its last lines are:\n\n"
+    "{tail}\n\n"
+    "Continue the same document from the line after these. Write only the text that is still missing: "
+    "do not repeat anything already written, do not start again, do not comment on the interruption, "
+    "and keep the headings, numbering, tables and citation style already in use. Finish every "
+    "remaining section."
+)
+_TAIL_LINES = 3
+
+
+def _through_last_complete_line(text: str) -> str:
+    """text without its last line, which a reply that hit the output cap may have left unfinished."""
+    return text[:text.rfind("\n")] if "\n" in text else ""
+
+
+def _tail_lines(text: str) -> List[str]:
+    """The last non-empty lines of text (at most _TAIL_LINES), in order."""
+    return [line for line in text.split("\n") if line.strip()][-_TAIL_LINES:]
+
+
+def _join_continuation(kept: str, more: str) -> str:
+    """kept, then more on a new line, without leading lines of `more` that repeat the end of `kept`."""
+    tail = [line.strip() for line in _tail_lines(kept)]
+    lines = more.strip("\n").split("\n")
+    head = [i for i, line in enumerate(lines) if line.strip()][:len(tail)]
+    for k in range(len(head), 0, -1):
+        if [lines[i].strip() for i in head[:k]] == tail[-k:]:
+            lines = lines[head[k - 1] + 1:]
+            break
+    return kept + "\n" + "\n".join(lines)
+
+
+async def stream_complete_reply(llm, messages, label: str):
+    """
+    stream_long_reply, continued while the reply stops at the output cap, at most MAX_CONTINUATIONS
+    times. Returns (text, cut_off, continuations); cut_off is True only if the text is still unfinished.
+    """
+    response, cut_off = await stream_long_reply(llm, messages, label)
+    text = extract_text_from_llm_response(response.content)
+    continuations = 0
+    while cut_off and continuations < MAX_CONTINUATIONS:
+        kept = _through_last_complete_line(text)
+        if not kept.strip():
+            break  # the cap was spent before any complete line was written: nothing to continue from
+        continuations += 1
+        print(f"↪️ Continuing the {label} after {len(kept):,} characters (continuation {continuations})")
+        response, cut_off = await stream_long_reply(llm, list(messages) + [
+            AIMessage(content=kept),
+            HumanMessage(content=CONTINUE_PROMPT.format(tail="\n".join(_tail_lines(kept)))),
+        ], f"{label}, continuation {continuations}")
+        more = extract_text_from_llm_response(response.content)
+        if not more.strip():
+            text, cut_off = kept, True  # nothing came back: the end is still missing
+            break
+        text = _join_continuation(kept, more)
+    return text, cut_off, continuations
 
 
 # Tool outputs that carry no data: no hits, an unreachable service, or an error the tool reports as text
@@ -1292,8 +1342,9 @@ def _create_expert_rag_tool(expert_alias: str, description: str):
     async def expert_kb_query(query: str) -> str:
         """Query a domain expert's scientific knowledge base."""
         try:
-            result = await query_expert_kb(expert_alias, query)
-            return str(result)
+            panel = await asyncio.to_thread(panel_evidence.cached_panel)
+            answer = panel.answer(query, expert_alias)
+            return json.dumps(answer, ensure_ascii=False) if answer else "Error: no matching indexed paper"
         except Exception as e:
             return f"Error querying KB: {str(e)}"
 
@@ -1340,22 +1391,8 @@ class ScientistsAgent(SubAgent):
             model_name=model_name
         )
 
-        # --- Discover RAG-ready experts (built ragstore OR downloaded papers) ---
-        rag_ready = get_rag_ready_experts()   # [{alias, …, status: 'built'|'pending'}, …]
-        rag_status = {e["alias"]: e["status"] for e in rag_ready}   # alias → 'built'|'pending'
-
-        built_count = sum(1 for s in rag_status.values() if s == "built")
-        pending_count = sum(1 for s in rag_status.values() if s == "pending")
-        if rag_status:
-            print(f"🧬 ScientistsAgent: {len(rag_status)} RAG expert(s) — "
-                  f"{built_count} built, {pending_count} pending build-on-first-query")
-        else:
-            print("⚠️  ScientistsAgent: no RAG-ready experts found")
-
-        # Build expert sub-agents.
-        # • RAG-ready experts (built or pending) → attach per-expert RAG tool.
-        #   Pending KBs are built lazily on first query via initialize_scientist_kb().
-        # • Unconfigured experts → LLM-only (still valuable for reasoning).
+        # The extractive tool uses indexed papers only. Never build a KB during an audit.
+        rag_status = {e["alias"]: "built" for e in get_built_experts()}
         self.experts: Dict[str, SubAgent] = {}
         for alias, prompt in self._EXPERT_PROMPTS.items():
             cfg = next((e for e in get_available_experts() if e["alias"] == alias), None)
@@ -1423,6 +1460,12 @@ class ScientistsAgent(SubAgent):
         """
         print(f"\n🧬 ScientistRouter: Analyzing task for expert delegation...")
         
+        # Review saved hypotheses without invoking the router or a language model.
+        if context and "saved_hypotheses" in context:
+            return await self.review_saved(context["saved_hypotheses"], context)
+        # Fixed 2026-12-21: the supplied patch read panel_evidence.FORMAT, which does not exist.
+        task += report_evidence.FORMAT
+
         # Step 1: Route
         routing = await self._route_task(task, context)
         print(f"📋 Routing decision: {routing.reasoning}")
@@ -1440,6 +1483,9 @@ class ScientistsAgent(SubAgent):
             expert = self.experts[expert_name]
             # Use tailored instructions if available, otherwise use original task
             expert_task = routing.expert_instructions.get(expert_name, task)
+            if expert.tools:
+                expert_task += ("\n" + panel_evidence.TASK + "\nUse the indexed-paper tool. Quote its DOI "
+                                "and separate exact gene evidence from contextual similarity.")
             expert_tasks.append((expert_name, expert.execute(expert_task, context)))
         
         # Run all expert tasks concurrently
@@ -1462,9 +1508,20 @@ class ScientistsAgent(SubAgent):
         
         # Step 3: Synthesize expert outputs
         synthesis = await self._synthesize_expert_outputs(task, context, routing, expert_results)
-        
+
+        if synthesis.get("success"):
+            draft = await self.review_saved(synthesis["result"], context or {})
+            if draft.get("checks"):
+                synthesis["result"] += "\n\n" + draft["result"]
+                synthesis["tool_outputs"] = draft["tool_outputs"]
+            elif not draft["success"]:
+                synthesis["result"] += "\n\nPanel review unavailable. " + draft["error"]
         return synthesis
-    
+
+    @staticmethod
+    async def review_saved(markdown, context):
+        return await asyncio.to_thread(panel_evidence.review_saved, markdown, context)
+
     async def _synthesize_expert_outputs(
         self,
         task: str,
@@ -1610,17 +1667,24 @@ def case_study_keep_unknown_cell_types(disease: Optional[str]) -> set:
     return case_study_flag_cell_types(disease, "keep_unknown_donor")
 
 
-# The AD case study's sex-stratified stage (tools/omic_tools/run_ad_sex_stratified.py): the disease
-# effect in females and in males for the three AD cohorts, a sex-by-disease interaction test, and the
-# four-sector figure. Its models take 17-39 minutes per cohort, so the agent starts it in the
-# background once the session's three AD cohorts are done (it reuses their omic_<cell type>/ folders)
-# and the reporter waits for it.
+# The case studies' sex-stratified stage (tools/omic_tools/run_sex_stratified.py, one stage per
+# case-study disease; AD runs run_ad_sex_stratified.py unchanged): the disease effect in females and
+# in males for the disease's three cohorts, a sex-by-disease interaction test, and the four-sector
+# figure. Its models take 17-39 minutes per AD cohort, so the agent starts it in the background once
+# the session's three cohorts are done (it reuses their omic_<cell type>/ folders) and the reporter
+# waits for it.
 
-# The volcano plot's dashed line: run_casestudy.R's --de-fdr default
-VOLCANO_FDR = 0.05
-# The sex-stratified figure's group names, in the order the reporter lists them
-SEX_GROUPS = {"disease.female": "AD female", "disease.male": "AD male",
-              "normal.female": "normal female", "normal.male": "normal male"}
+# The volcano plot's dashed line, on the raw p-value: run_casestudy.R's --de-fdr default, the cut
+# of the discovery and replication rule
+VOLCANO_P = 0.05
+# The sex-stratified figure's groups, in the order the reporter lists them
+SEX_GROUP_KEYS = ("disease.female", "disease.male", "normal.female", "normal.male")
+
+
+def sex_group_names(label: str) -> Dict[str, str]:
+    """The four groups' names for a stage's disease label: "AD female", ..., "normal male"."""
+    return {key: f"{label if status == 'disease' else status} {sex}"
+            for key in SEX_GROUP_KEYS for status, sex in [key.split(".")]}
 
 
 def _same_disease(name: Optional[str], other: str) -> bool:
@@ -1628,26 +1692,34 @@ def _same_disease(name: Optional[str], other: str) -> bool:
     return bool(name) and disease_key(pd.Series([name, other])).nunique() == 1
 
 
-def ad_sex_stage_ready(session_dir: str, omic_runs: List[Dict[str, Any]]) -> bool:
-    """True when each cohort of the AD sex stage had a successful disease-vs-normal run in this session
-    and its folder holds the files the sex model reads. Never for a discovery and replication run:
-    its cohort folder holds the replication half only, and the sex stage has no such protocol."""
-    if any(run.get("discovery_replication") for run in omic_runs):
-        return False
+def sex_stage_for(omic_runs: List[Dict[str, Any]]) -> Optional[sex_stage.Stage]:
+    """The sex stage of the case-study disease this session's omics runs analysed, if any."""
+    for stage in sex_stage.STAGES:
+        if any(run.get("label") == "disease" and _same_disease(run.get("disease"), stage.disease)
+               for run in omic_runs):
+            return stage
+    return None
+
+
+def sex_stage_ready(session_dir: str, omic_runs: List[Dict[str, Any]], stage: sex_stage.Stage) -> bool:
+    """True when each cohort of the stage had a successful disease-vs-normal run in this session and its
+    folder holds a finished discovery and replication analysis (both halves' inputs): the sex model is
+    fitted to both halves together (run_ad_sex_stratified.whole_cohort_inputs)."""
     done = {(run.get("cell_type") or "").lower() for run in omic_runs
             if run.get("de_success") and run.get("label") == "disease"
-            and _same_disease(run.get("disease"), ad_sex_stage.DISEASE)}
-    return all(cell_type in done and ad_sex_stage.has_sex_model_inputs(
-                   os.path.join(session_dir, cohort_folder_name(cell_type)))
-               for cell_type, _ in ad_sex_stage.COHORTS)
+            and _same_disease(run.get("disease"), stage.disease)}
+    return all(cell_type in done and sex_stage.is_finished(
+                   os.path.join(session_dir, cohort_folder_name(cell_type)), stage)
+               for cell_type, _ in stage.cohorts)
 
 
-def read_ad_sex_stage_facts(session_dir: str) -> Dict[str, Any]:
-    """The AD sex stage's figure (relative to the session folder) and, per cohort, the numbers the
-    reporter interprets: summary.json without its donor fields, and the figure's gene categories."""
+def read_sex_stage_facts(session_dir: str, stage: sex_stage.Stage) -> Dict[str, Any]:
+    """The stage's figure (relative to the session folder) and, per cohort, the numbers the reporter
+    interprets: summary.json without its donor fields, and the figure's gene categories."""
     out_dir = os.path.join(session_dir, "sex_stratified")
+    group_names = sex_group_names(stage.label)
     cohorts = []
-    for cell_type, _ in ad_sex_stage.COHORTS:
+    for cell_type, _ in stage.cohorts:
         folder = os.path.join(out_dir, ad_sex_stage.slug(cell_type))
         with open(os.path.join(folder, "summary.json"), encoding="utf-8") as handle:
             summary = json.load(handle)
@@ -1659,7 +1731,10 @@ def read_ad_sex_stage_facts(session_dir: str) -> Dict[str, Any]:
             ["interaction_P", "Gene"], kind="stable").head(5)
         cohorts.append({
             "name": cell_type,
-            "metacells": [(name, metacells[group]) for group, name in SEX_GROUPS.items() if group in metacells],
+            "metacells": [(name, metacells[group]) for group, name in group_names.items() if group in metacells],
+            # False where sex_stratified_de.R left the dataset term out: one dataset, or datasets
+            # confounded with the status x sex groups (controls from other studies)
+            "dataset_term": "dataset" in summary["model"],
             "genes": summary["genes"],
             "pearson_r": summary["pearson_r_female_male"],
             "counts": {category: int(n) for category, n in categories.items()},
@@ -1670,8 +1745,11 @@ def read_ad_sex_stage_facts(session_dir: str) -> Dict[str, Any]:
             "top_interaction": [(row["Gene"], row["disease_in_female_logFC"], row["disease_in_male_logFC"],
                                  row["interaction_FDR"]) for _, row in interaction.iterrows()],
         })
-    return {"figure": os.path.relpath(os.path.join(out_dir, f"{ad_sex_stage.OUT_NAME}.png"), session_dir),
-            "fdr": summary["cutoffs"]["FDR"], "lfc": summary["cutoffs"]["abs_log2FC"], "cohorts": cohorts}
+    return {"figure": os.path.relpath(os.path.join(out_dir, f"{stage.out_name}.png"), session_dir),
+            "fdr": summary["cutoffs"]["FDR"], "lfc": summary["cutoffs"]["abs_log2FC"], "cohorts": cohorts,
+            "label": stage.label, "disease": stage.disease, "borrowed_controls": stage.borrowed_controls,
+            # set only when the models were fitted with a detection filter (the same for every cohort)
+            "min_detection": (summary.get("detection_filter") or {}).get("min_fraction")}
 
 
 def read_volcano_facts(session_dir: str, omic_runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1688,7 +1766,7 @@ def read_volcano_facts(session_dir: str, omic_runs: List[Dict[str, Any]]) -> Lis
         de = pd.read_csv(table)
         # logFC = log2(mean disease / mean normal): +-Inf when one group mean is 0. Such genes
         # count as up/down and are drawn at the axis edge; the fold-change summary uses finite values.
-        significant = de.loc[de["adj.P.Val"] < VOLCANO_FDR, "logFC"]
+        significant = de.loc[de["P.Value"] < VOLCANO_P, "logFC"]
         finite = significant[significant.abs() < float("inf")]
         labeled_csv = os.path.join(folder, "DE_results_panel_A_labeled_genes.csv")
         labeled = pd.read_csv(labeled_csv) if os.path.exists(labeled_csv) else pd.DataFrame()
@@ -1708,15 +1786,36 @@ def read_volcano_facts(session_dir: str, omic_runs: List[Dict[str, Any]]) -> Lis
             "half": "replication" if run.get("discovery_replication") else None,
             "figure": os.path.relpath(figure, session_dir),
             "genes": len(de),
-            "fdr": VOLCANO_FDR,
+            "p": VOLCANO_P,
             "up": int((significant > 0).sum()),
             "down": int((significant < 0).sum()),
             "median_abs_log2fc": float(finite.abs().median()) if len(finite) else 0.0,
             "max_abs_log2fc": float(finite.abs().max()) if len(finite) else 0.0,
             "infinite_log2fc": int((de["logFC"].abs() == float("inf")).sum()),
             "label_rule": label_rule,
-            "labeled": [(row["gene_symbol"], float(row["logFC"]), float(row["adj.P.Val"]), str(row["status"]).lower())
+            "labeled": [(row["gene_symbol"], float(row["logFC"]), float(row["P.Value"]), str(row["status"]).lower())
                         for _, row in labeled.iterrows()],
+        })
+    return facts
+
+
+def read_discovery_replication_facts(session_dir: str, omic_runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Per discovery and replication run with its figure (discovery_replication_plot): the figure
+    (relative to the session folder) and the numbers the reporter interprets, from the run's record."""
+    facts = []
+    for run in omic_runs:
+        record = run.get("discovery_replication") or {}
+        figure = record.get("figure")
+        if not (figure and os.path.exists(figure)) or record.get("pearson_r_discovery_genes") is None:
+            continue
+        facts.append({
+            "name": run.get("cell_type") or run.get("disease"),
+            "figure": os.path.relpath(figure, session_dir),
+            **{key: record.get(key) for key in (
+                "p_value_threshold", "tested_genes", "discovery_genes", "discovery_genes_tested_in_replication",
+                "same_direction", "opposite_direction_significant", "replicated_genes", "replicated_up",
+                "replicated_down", "pearson_r_discovery_genes", "discovery_genes_plotted", "pearson_r_all_genes",
+                "genes_plotted")},
         })
     return facts
 
@@ -1727,7 +1826,7 @@ class LangGraphOmniCellAgent:
     """
     
     def __init__(self, model_name: str = DEFAULT_MODEL, log_dir: str = None, session_id: str = None, llm=None,
-                 lead_model_name: str = LEAD_MODEL, lead_llm=None):
+                 lead_model_name: str = LEAD_MODEL, lead_llm=None, disabled_agents: Optional[List[str]] = None):
         """
         Initialize the LangGraph agent system.
 
@@ -1739,6 +1838,9 @@ class LangGraphOmniCellAgent:
             lead_model_name: LLM of the planner, replanner, reporter and report revision (default: LEAD_MODEL,
                 at LEAD_REASONING_EFFORT)
             lead_llm: Optional pre-configured LLM instance for those steps
+            disabled_agents: Sub-agents left out of the run (ablation study). The planner and replanner are
+                not offered them, tasks assigned to them are dropped from the plan, and the reporter is not
+                asked for the report steps built on them.
         """
         if log_dir is None:
             log_dir = get_path('logs.base', absolute=True, create=True)
@@ -1775,12 +1877,23 @@ class LangGraphOmniCellAgent:
                 model.callbacks = list(existing_callbacks or []) + [self._usage_callback]
         set_current_tracker(self.usage_tracker)
 
-        # Future of the AD sex-stratified stage once started (see _start_ad_sex_stage)
-        self._ad_sex_stage = None
+        # (stage, future) of the sex-stratified stage once started (see _start_sex_stage)
+        self._sex_stage = None
 
         # Initialize sub-agents
         self._init_sub_agents()
-        
+
+        # Ablation: the disabled sub-agents are removed before the graph is built
+        self.disabled_agents = sorted(set(disabled_agents or []))
+        unknown = set(self.disabled_agents) - set(self.sub_agents)
+        if unknown:
+            raise ValueError(f"Unknown agents to disable: {', '.join(sorted(unknown))}; "
+                             f"sub-agents are {', '.join(self.sub_agents)}")
+        for name in self.disabled_agents:
+            del self.sub_agents[name]
+        if self.disabled_agents:
+            print(f"🧪 Disabled for ablation: {', '.join(self.disabled_agents)}")
+
         # Build the graph
         self.graph = self._build_graph()
         
@@ -1816,13 +1929,7 @@ class LangGraphOmniCellAgent:
                 llm=self.llm
             ),
             
-            "BioMarkerKGAgent": SubAgent(
-                name="BioMarkerKGAgent",
-                description=prompts.BIOMARKER_KG_AGENT_DESCRIPTION,
-                system_message=prompts.BIOMARKER_KG_AGENT_SYSTEM_MESSAGE,
-                tools=[biomarker_kg_tool],
-                llm=self.llm
-            )
+            "BioMarkerKGAgent": primekg.BioMarkerKGAgent()
         }
     
     @staticmethod
@@ -1884,16 +1991,31 @@ class LangGraphOmniCellAgent:
 
         fixed_cohorts = prompts.fixed_cohorts_list(
             [(disease, c["organ"], cohort_cell_types(c)) for disease, c in CASE_STUDY_COHORTS.items()])
-        planning_prompt = prompts.planner_prompt(state['query'], fixed_cohorts)
-        
+        planning_prompt = prompts.planner_prompt(state['query'], fixed_cohorts, tuple(self.sub_agents))
+
+        if report_evidence.PANEL in self.sub_agents:
+            planning_prompt += "\nScientistsAgent must finish the plan. " + panel_evidence.TASK
+        if report_evidence.KG in self.sub_agents:
+            planning_prompt += "\nBioMarkerKGAgent. " + report_evidence.KG_TASK
+
         # Try structured output first (more robust)
         try:
             structured_llm = self.lead_llm.with_structured_output(ResearchPlan)
-            plan_result: ResearchPlan = await structured_llm.ainvoke([
-                SystemMessage(content=prompts.PLANNER_SYSTEM_MESSAGE),
+            planner_messages = [
+                SystemMessage(content=prompts.planner_system_message(tuple(self.sub_agents))),
                 HumanMessage(content=planning_prompt)
-            ])
-            
+            ]
+            plan_result: ResearchPlan = await structured_llm.ainvoke(planner_messages)
+            # A reply without a single task is not a plan. Seen once with gemini-4-carbon (2026-12-21,
+            # LUAD): the run went on with the two evidence tasks alone, without any expression
+            # analysis, and ended as a success. Ask again instead; a plan with tasks is never re-asked.
+            empty_plan_replies = 0
+            while not plan_result.tasks and empty_plan_replies < MAX_EMPTY_PLAN_REPLIES:
+                empty_plan_replies += 1
+                print(f"⚠️ The planner returned no tasks; asking again "
+                      f"({empty_plan_replies} of {MAX_EMPTY_PLAN_REPLIES})")
+                plan_result = await structured_llm.ainvoke(planner_messages)
+
             # Convert Pydantic model to SubTask list
             tasks = []
             for planned_task in plan_result.tasks:
@@ -1906,7 +2028,9 @@ class LangGraphOmniCellAgent:
                     error=None,
                     attempts=0
                 ))
-            
+            tasks = self._drop_disabled_tasks(tasks)
+
+            tasks = report_evidence.plan(tasks, self.sub_agents)
             print(f"📝 Created plan with {len(tasks)} tasks (structured output):")
             for task in tasks:
                 print(f"   - {task['id']}: {task['description'][:50]}... ({task['assigned_agent']})")
@@ -1918,7 +2042,9 @@ class LangGraphOmniCellAgent:
                 "analysis": plan_result.analysis,
                 "tasks_created": len(tasks)
             }
-            
+            if empty_plan_replies:
+                process_entry["empty_plan_replies"] = empty_plan_replies
+
             return {
                 "plan": tasks,
                 "current_task_index": 0,
@@ -1926,7 +2052,7 @@ class LangGraphOmniCellAgent:
                 "process_log": state.get("process_log", []) + [process_entry],
                 "messages": [AIMessage(content=f"Plan created with {len(tasks)} tasks")]
             }
-            
+
         except Exception as e:
             print(f"⚠️ Structured output failed: {e}, falling back to JSON parsing")
             
@@ -1957,7 +2083,9 @@ class LangGraphOmniCellAgent:
                         error=None,
                         attempts=0
                     ))
-                
+                tasks = self._drop_disabled_tasks(tasks)
+
+                tasks = report_evidence.plan(tasks, self.sub_agents)
                 print(f"📝 Created plan with {len(tasks)} tasks (JSON fallback):")
                 for task in tasks:
                     print(f"   - {task['id']}: {task['description'][:50]}... ({task['assigned_agent']})")
@@ -1996,19 +2124,46 @@ class LangGraphOmniCellAgent:
             )
             for task_id, agent_name, description in prompts.default_plan(state['query'])
         ]
-        
+        default_tasks = self._drop_disabled_tasks(default_tasks)
+
         print(f"📝 Created default plan with {len(default_tasks)} tasks:")
         for task in default_tasks:
             print(f"   - {task['id']}: {task['description'][:50]}... ({task['assigned_agent']})")
         
         return {
-            "plan": default_tasks,
+            "plan": report_evidence.plan(default_tasks, self.sub_agents),
             "current_task_index": 0,
             "status": "executing",
             "process_log": state.get("process_log", []) + [{"phase": "planning", "fallback": "default_4step"}],
             "messages": [AIMessage(content="Created default 4-step workflow")]
         }
-    
+
+    def _drop_disabled_tasks(self, tasks: List[SubTask]) -> List[SubTask]:
+        """Ablation: tasks assigned to a disabled agent leave the plan (they are not failures)."""
+        dropped = [t for t in tasks if t["assigned_agent"] in self.disabled_agents]
+        for task in dropped:
+            print(f"🧪 Dropped {task['id']}: {task['assigned_agent']} is disabled")
+        return [t for t in tasks if t["assigned_agent"] not in self.disabled_agents]
+
+    @staticmethod
+    def _log_task_output(task: SubTask, agent_name: str, result: Dict[str, Any],
+                         tool_outputs: List[Dict[str, Any]], seconds: float) -> None:
+        """Append a task's full answer and raw tool outputs to <session_dir>/task_outputs.jsonl, so a
+        report's genes and citations can be traced to what the tools returned (the conversation log
+        keeps only the first 1,000 characters of each answer)."""
+        try:
+            with open(os.path.join(get_current_session_dir(), "task_outputs.jsonl"), "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "timestamp": datetime.now().isoformat(timespec="seconds"), "task_id": task["id"],
+                    "agent": agent_name, "description": task["description"], "attempt": task["attempts"],
+                    "seconds": round(seconds, 1), "success": result.get("success", False),
+                    "result": result.get("result", result.get("error", "")),
+                    "tool_outputs": [{"tool": c["tool"], "args": c["args"], "output": str(c["output"])}
+                                     for c in tool_outputs],
+                }, ensure_ascii=False, default=str) + "\n")
+        except OSError as error:
+            print(f"[Log] Could not save the task output: {error}")
+
     async def _execution_node(self, state: AgentState) -> Dict[str, Any]:
         """Execute the current task in the plan"""
         print("\n🔄 EXECUTION PHASE")
@@ -2060,7 +2215,8 @@ class LangGraphOmniCellAgent:
         context = {
             "query": state["query"],
             "session_id": state["session_id"],
-            "previous_results": state.get("agent_outputs", {}),
+            "previous_results": {k: {field: value for field, value in v.items() if field != "selected_edges"}
+                                 for k, v in state.get("agent_outputs", {}).items()},
             # Structured data for programmatic access by downstream agents
             "shared_data": context_shared,
             "top_genes": shared_data.get("top_genes", []),  # Explicit gene list
@@ -2078,10 +2234,13 @@ class LangGraphOmniCellAgent:
         # Structured tool outputs are kept out of agent_outputs (they are passed to every later
         # agent as context); they are read here even if the task failed, since the tool data are real
         tool_outputs = result.pop("tool_outputs", [])
+        if agent_name == report_evidence.KG:
+            primekg.log_calls(get_current_session_dir(), tool_outputs)
+        self._log_task_output(current_task, agent_name, result, tool_outputs, task_seconds)
         shared_data = self._extract_structured_data(
             agent_name, result, dict(state.get("shared_data", {})), tool_outputs)
         if agent_name == "OmicMiningAgent":
-            self._start_ad_sex_stage(shared_data.get("omic_runs", []))
+            self._start_sex_stage(shared_data.get("omic_runs", []))
 
         # Process result
         process_entry = {
@@ -2139,32 +2298,36 @@ class LangGraphOmniCellAgent:
                 "messages": [AIMessage(content=f"Task {current_task['id']} failed: {result.get('error', '')}")]
             }
     
-    def _start_ad_sex_stage(self, omic_runs: List[Dict[str, Any]]) -> None:
-        """Start the AD sex-stratified stage in a background thread, once per session, as soon as its
-        three cohorts are done; the reporter waits for it (_finish_ad_sex_stage)."""
+    def _start_sex_stage(self, omic_runs: List[Dict[str, Any]]) -> None:
+        """Start the sex-stratified stage of the session's case-study disease in a background thread,
+        once per session, as soon as its three cohorts are done; the reporter waits for it
+        (_finish_sex_stage)."""
         session_dir = get_current_session_dir()
-        if self._ad_sex_stage is not None or not ad_sex_stage_ready(session_dir, omic_runs):
+        stage = sex_stage_for(omic_runs)
+        if self._sex_stage is not None or stage is None or not sex_stage_ready(session_dir, omic_runs, stage):
             return
-        print("🧬 Starting the AD sex-stratified models in the background (17-39 min per cohort)")
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ad_sex_stage")
-        self._ad_sex_stage = executor.submit(ad_sex_stage.main, session_dir)
+        print(f"🧬 Starting the {stage.label} sex-stratified models in the background")
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sex_stage")
+        self._sex_stage = (stage, executor.submit(sex_stage.main, session_dir, stage))
         executor.shutdown(wait=False)
 
-    async def _finish_ad_sex_stage(self, session_dir: str) -> Optional[Dict[str, Any]]:
-        """Wait for the AD sex-stratified stage if it was started. Returns its facts for the reporter,
-        {"error": message} if it failed, or None if it never started."""
-        if self._ad_sex_stage is None:
+    async def _finish_sex_stage(self, session_dir: str) -> Optional[Dict[str, Any]]:
+        """Wait for the sex-stratified stage if it was started. Returns its facts for the reporter,
+        {"error": message, ...} if it failed, or None if it never started."""
+        if self._sex_stage is None:
             return None
+        stage, future = self._sex_stage
         start = time.perf_counter()
-        if not self._ad_sex_stage.done():
-            print("⏳ Waiting for the AD sex-stratified models to finish")
+        if not future.done():
+            print(f"⏳ Waiting for the {stage.label} sex-stratified models to finish")
         try:
-            await asyncio.wrap_future(self._ad_sex_stage)
-            facts = read_ad_sex_stage_facts(session_dir)
+            await asyncio.wrap_future(future)
+            facts = read_sex_stage_facts(session_dir, stage)
         except Exception as error:
-            print(f"⚠️ AD sex-stratified stage failed: {type(error).__name__}: {error}")
-            return {"error": f"{type(error).__name__}: {str(error)[:300]}"}
-        print(f"🧬 AD sex-stratified stage done (reporter waited {time.perf_counter() - start:.0f} s)")
+            print(f"⚠️ {stage.label} sex-stratified stage failed: {type(error).__name__}: {error}")
+            return {"error": f"{type(error).__name__}: {str(error)[:300]}", "label": stage.label,
+                    "disease": stage.disease}
+        print(f"🧬 {stage.label} sex-stratified stage done (reporter waited {time.perf_counter() - start:.0f} s)")
         return facts
 
     def _extract_structured_data(self, agent_name: str, result: Dict[str, Any], shared_data: Dict[str, Any],
@@ -2373,8 +2536,8 @@ class LangGraphOmniCellAgent:
             for root, _, files in sorted(os.walk(os.path.join(session_dir, sub))):
                 omic_figures += [os.path.relpath(os.path.join(root, f), session_dir)
                                  for f in sorted(files) if f.endswith(".png")]
-        # The AD sex-stratified stage, if it was started, and its figure
-        sex_facts = await self._finish_ad_sex_stage(session_dir)
+        # The sex-stratified stage, if it was started, and its figure
+        sex_facts = await self._finish_sex_stage(session_dir)
         if sex_facts and not sex_facts.get("error"):
             omic_figures.append(sex_facts["figure"])
         omic_figure_section = prompts.omic_figures_section(omic_figures)
@@ -2384,6 +2547,8 @@ class LangGraphOmniCellAgent:
         omic_runs = state.get("shared_data", {}).get("omic_runs", [])
         cohort_section = prompts.omic_cohorts_section(omic_runs)
         volcano_figure_section = prompts.volcano_section(read_volcano_facts(session_dir, omic_runs))
+        replication_section = prompts.discovery_replication_section(
+            read_discovery_replication_facts(session_dir, omic_runs))
         sex_section = prompts.sex_stratified_section(sex_facts)
 
         # Failed and never-run tasks: the report must say this evidence is missing instead of filling
@@ -2393,15 +2558,17 @@ class LangGraphOmniCellAgent:
 
         reporting_prompt = prompts.reporter_prompt(state['query'], completed_tasks, cohort_section,
                                                    missing_section, omic_figure_section,
-                                                   volcano_figure_section, sex_section)
+                                                   volcano_figure_section, sex_section, replication_section,
+                                                   agents=tuple(self.sub_agents))
 
-        response, cut_off = await stream_long_reply(self.lead_llm, [
+        reporting_prompt = report_evidence.reporter_prompt(reporting_prompt, self.sub_agents)
+        # A report that stops at the output cap is continued (stream_complete_reply), so its end
+        # is missing only if it is still unfinished after MAX_CONTINUATIONS continuations
+        report, cut_off, continuations = await stream_complete_reply(self.lead_llm, [
             SystemMessage(content=prompts.REPORTER_SYSTEM_MESSAGE),
             HumanMessage(content=reporting_prompt)
         ], "report")
-
-        # Extract text from response using helper function
-        report = extract_text_from_llm_response(response.content)
+        report = await asyncio.to_thread(report_evidence.finalize, report, state, session_dir, self.sub_agents)
         if cut_off:
             report += REPORT_CUT_OFF_NOTE
 
@@ -2420,6 +2587,7 @@ class LangGraphOmniCellAgent:
                 "timestamp": datetime.now().isoformat(),
                 "report_length": len(report),
                 "report_cut_off": cut_off,
+                "report_continuations": continuations,
                 "report_path": report_path
             }]
         }
@@ -2541,15 +2709,19 @@ class LangGraphOmniCellAgent:
                 if not run.get("top_genes"):
                     appendix_parts.append("No differential expression results.\n\n")
                     continue
-                appendix_parts.append("| # | Gene | Log2FC | FDR | Direction |\n")
-                appendix_parts.append("|---|------|--------|-----|----------|\n")
+                appendix_parts.append("| # | Gene | Log2FC | p-value | FDR | Direction |\n")
+                appendix_parts.append("|---|------|--------|---------|-----|----------|\n")
                 for i, gene in enumerate(run["top_genes"], 1):
                     log2fc = gene.get("log2_fold_change")
-                    fdr = gene.get("FDR")
-                    direction = "N/A" if log2fc is None else ("up" if log2fc > 0 else "down")
+                    p_value, fdr = gene.get("p_value"), gene.get("FDR")
+                    # Replicated genes carry limma's tested direction; otherwise the fold change's sign
+                    direction = gene.get("direction") or (
+                        "N/A" if log2fc is None else ("up" if log2fc > 0 else "down"))
                     log2fc = f"{log2fc:.3f}" if isinstance(log2fc, float) else "N/A"
+                    p_value = f"{p_value:.2e}" if isinstance(p_value, float) else "N/A"
                     fdr = f"{fdr:.2e}" if isinstance(fdr, float) else "N/A"
-                    appendix_parts.append(f"| {i} | {gene.get('gene_name')} | {log2fc} | {fdr} | {direction} |\n")
+                    appendix_parts.append(
+                        f"| {i} | {gene.get('gene_name')} | {log2fc} | {p_value} | {fdr} | {direction} |\n")
                 appendix_parts.append("\n")
                 appendix_parts.append(f"### Enriched Terms (Enrichr, adjusted p < 0.05): {name}\n\n")
                 appendix_parts.append(prompts.format_enrichment_terms(run.get("enrichment_top_terms")) + "\n")
@@ -3083,13 +3255,12 @@ query: {query}
         revision_prompt = prompts.report_revision_prompt(original_report, feedback)
 
         with usage_label("revision"):
-            response, cut_off = await stream_long_reply(self.lead_llm, [
+            revised_report, cut_off, _ = await stream_complete_reply(self.lead_llm, [
                 SystemMessage(content=prompts.REPORT_REVISION_SYSTEM_MESSAGE),
                 HumanMessage(content=revision_prompt),
             ], "revised report")
         self._save_usage_log(finish=False)
 
-        revised_report = extract_text_from_llm_response(response.content)
         if cut_off:
             revised_report += REPORT_CUT_OFF_NOTE
 
@@ -3217,6 +3388,16 @@ revision_feedback: |
         self._usage_callback.tracker = self.usage_tracker
         set_current_tracker(self.usage_tracker)
 
+        # The run's configuration, so a session states which system produced it (ablation studies)
+        try:
+            with open(os.path.join(self.session_dir, "run_config.json"), "w", encoding="utf-8") as handle:
+                json.dump({"started": datetime.now().isoformat(timespec="seconds"), "query": query,
+                           "session_id": self.session_id, "model": self.model_name,
+                           "lead_model": self.lead_model_name, "disabled_agents": self.disabled_agents,
+                           "sub_agents": list(self.sub_agents)}, handle, indent=2)
+        except OSError as error:
+            print(f"[Run] Could not save run_config.json: {error}")
+
         # Initialize state
         initial_state: AgentState = {
             "query": query,
@@ -3286,13 +3467,21 @@ async def main():
         default=None,
         help="Session ID for this run"
     )
-    
+    parser.add_argument(
+        "--disable-agents",
+        nargs="+",
+        default=[],
+        choices=list(prompts.SUB_AGENT_NAMES),
+        help="Sub-agents to leave out of the run (ablation study)"
+    )
+
     args = parser.parse_args()
-    
+
     agent = LangGraphOmniCellAgent(
         model_name=args.model,
         lead_model_name=args.lead_model,
-        session_id=args.session_id
+        session_id=args.session_id,
+        disabled_agents=args.disable_agents
     )
     
     report = await agent.run(args.query)

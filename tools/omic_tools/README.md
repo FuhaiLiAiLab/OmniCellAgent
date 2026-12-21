@@ -16,8 +16,9 @@ Every group of each half needs at least 10 metacells and 2 persons, and is cappe
 
 **Which genes are replicated** (`discovery_replication.replicate`):
 
-- **Discovery genes:** FDR < 0.05 in the discovery half, over all tested genes.
-- **Replicated genes:** discovery genes with the same direction in the replication half and FDR < 0.05 there, computed over the discovery genes only. The direction is the sign of limma's t statistic.
+- **Discovery genes:** raw p < 0.05 in the discovery half.
+- **Replicated genes:** discovery genes with the same direction in the replication half and raw p < 0.05 there. The direction is the sign of limma's t statistic. No multiple-testing correction (since 2026-11-19; before, FDR < 0.05 in both steps). The FDR columns are kept for reference.
+- **Figure:** `discovery_replication/discovery_vs_replication_log2fc.{png,pdf}` (`discovery_replication_plot.py`): each gene's limma log2FC in the discovery half against the replication half, replicated genes in dark blue, Pearson r over the discovery genes in the title.
 
 **Files** (in the cohort's session folder):
 
@@ -170,7 +171,8 @@ sections at the top of this file.
 ## Volcano plot
 
 `run_casestudy.R` draws the volcano of every cohort, on its own and as panel A of
-`DE_results_figure_ABCD`. A gene is colored if FDR < 0.05, and the sign of its
+`DE_results_figure_ABCD`. A gene is colored if its raw p < 0.05 (the y axis is
+-log10 P, since 2026-11-19; before, BH-adjusted P), and the sign of its
 fold change sets the direction. There is no fold-change cutoff: the former
 |log2FC| >= 1 cutoff, applied on the log2(CP10K + 1) scale, left the AD microglia
 cohort with no colored gene.

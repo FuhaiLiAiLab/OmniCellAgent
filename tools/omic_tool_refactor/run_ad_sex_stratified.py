@@ -11,8 +11,9 @@
    together, the metacells the discovery and replication analysis used, so the four files it
    reads are rebuilt for the whole cohort in <output_root>/sex_stratified/<slug>/inputs/. The
    agent has no sex stage after a discovery and replication run.
-3. Sex models: sex_stratified_de.R on the three whole-cohort inputs in parallel, into
-   <output_root>/sex_stratified/<slug>/. The sex figure is not filtered by replication.
+3. Sex models: sex_stratified_de.R on the three whole-cohort inputs one after another, each on
+   every CPU of the job (its duplicateCorrelation runs on forked workers, same result as serial),
+   into <output_root>/sex_stratified/<slug>/. The sex figure is not filtered by replication.
 4. Figure: plot_sex_stratified_scatter.py, one panel per cohort, into
    <output_root>/sex_stratified/foursector_scatter_AD.{png,pdf}. A gene is colored in a sex if
    FDR < 0.05 and |log2FC| >= LFC_THRESHOLD (0.15; the 2026-10-30 figure used 0.5). The axes are
@@ -21,7 +22,6 @@
 Run with R set up (scripts/r_env.sh), from any directory:
   scripts/r_env.sh <omnicellagent python> tools/omic_tool_refactor/run_ad_sex_stratified.py <output_root>
 """
-from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import os
@@ -51,8 +51,11 @@ TITLE = ("Sex-Specific DEG Landscape in Alzheimer's Disease "
 # Both axes span -L..L. "auto": 1.2 x the largest |log2FC| in any panel (1.2 on 2026-11-02, since
 # no gene exceeds 0.98); the 2026-10-30 figure used 5, which squeezed every gene near the origin.
 AXIS_LIMIT = "auto"
-# The full-gene models took 17, 27 and 39 minutes on 2026-11-02
-SEX_MODEL_TIMEOUT = 2 * 3600
+# The full-gene models took 17, 27 and 39 minutes on 2026-11-02 (OmniCellTOSG). On the OCA release with
+# both halves, glutamatergic neuron (4,000 metacells) took 3 h 15 min on 2026-11-19 (4 CPUs) after the
+# former 2 h limit stopped it; almost all of it is duplicateCorrelation's per-gene mixed-model fits,
+# which sex_stratified_de.R now spreads over the job's CPUs. The limit covers a job with few CPUs.
+SEX_MODEL_TIMEOUT = 6 * 3600
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Each half's files in a finished cohort folder: the discovery half's in discovery/, the
 # replication half's at the top level
@@ -168,16 +171,23 @@ def whole_cohort_inputs(cohort_dir, inputs_dir):
     return inputs_dir
 
 
-def run_sex_models(input_dirs, out_dir):
-    """sex_stratified_de.R on every whole-cohort input folder at once; an R failure raises."""
+def job_cores():
+    """CPUs this job may use: the affinity mask a Slurm job sets (os.cpu_count() would count the
+    whole machine)."""
+    return len(os.sched_getaffinity(0))
+
+
+def run_sex_models(input_dirs, out_dir, cores=None):
+    """sex_stratified_de.R on each whole-cohort input folder in turn, each on all `cores` (default:
+    job_cores()); an R failure raises. One model at a time on every CPU finishes sooner than the
+    models side by side, where the largest cohort would keep a third of the CPUs busy alone."""
     script = os.path.join(HERE, "sex_stratified_de.R")
-    with ThreadPoolExecutor(max_workers=len(input_dirs)) as pool:
-        futures = [pool.submit(run_r_script, script,
-                               [input_dir, os.path.join(out_dir, name), str(LFC_THRESHOLD)],
-                               timeout=SEX_MODEL_TIMEOUT)
-                   for name, input_dir in input_dirs.items()]
-        for future in futures:
-            future.result()
+    cores = cores or job_cores()
+    for name, input_dir in input_dirs.items():
+        print(f"[Sex model] {name}: {cores} cores")
+        # One BLAS thread per R process: the model forks `cores` workers (duplicateCorrelation)
+        run_r_script(script, [input_dir, os.path.join(out_dir, name), str(LFC_THRESHOLD), str(cores)],
+                     timeout=SEX_MODEL_TIMEOUT, env={"MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
 
 
 def draw_figure(out_dir):

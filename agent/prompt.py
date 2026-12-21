@@ -116,12 +116,14 @@ STEP 1 says.
   `control_source` is "other_datasets", the normal metacells came from other studies: state
   `control_note` in one sentence in your summary.
   A disease run follows a discovery and replication protocol: the cohort is divided into two
-  halves that share no person, genes are selected in the discovery half (FDR < 0.05) and
-  confirmed in the replication half (same direction and FDR < 0.05 among the discovery genes).
-  `top_genes_by_fdr` and `enrichment_top_terms` then hold replicated genes only, with the
-  replication half's fold change and FDR, and `discovery_replication` gives how the halves
-  were formed (`route`), each half's studies, metacells and persons, and the numbers of
-  discovery and replicated genes. Report those two numbers and call the genes "replicated".
+  halves that share no person, genes are selected in the discovery half (p < 0.05) and
+  confirmed in the replication half (p < 0.05 there, same direction); there is no
+  multiple-testing correction. `top_genes_by_fdr` and `enrichment_top_terms` then hold
+  replicated genes only, ranked by the replication half's p-value, with the replication half's
+  fold change and p-value, and `discovery_replication` gives how the halves were formed
+  (`route`), each half's studies, metacells and persons, the numbers of discovery and
+  replicated genes, and the correlation of the two halves' fold changes
+  (`pearson_r_discovery_genes`). Report those numbers and call the genes "replicated".
   If no gene replicated, say so; do not report discovery-only genes as findings. If the
   cohort could not be divided into two halves, no analysis is run and the message says why.
 - label="gender" → female vs male comparison within the queried subset.
@@ -518,15 +520,16 @@ def fixed_cohorts_list(cohorts):
     )
 
 
-def planner_prompt(query, fixed_cohorts):
-    """fixed_cohorts: fixed_cohorts_list of CASE_STUDY_COHORTS."""
-    return f"""Create a comprehensive research plan for hypothesis-driven discovery:
+SUB_AGENT_NAMES = ("OmicMiningAgent", "BioMarkerKGAgent", "PubMedResearcher", "ScientistsAgent", "GoogleSearcher")
 
-Query: {query}
 
-**Goal**: Generate thorough Gene→Pathway→Phenotype grounded hypotheses with literature validation.
-
-**FIXED CELL-TYPE COHORTS (MANDATORY — overrides any other omics instruction):**
+def planner_prompt(query, fixed_cohorts, agents=SUB_AGENT_NAMES):
+    """fixed_cohorts: fixed_cohorts_list of CASE_STUDY_COHORTS. agents: the sub-agents of this run; an
+    ablation run leaves some out, and the prompt then neither offers nor requires them (with all of
+    them the text is the full system's)."""
+    omics, kg, pubmed, scientists = (name in agents for name in SUB_AGENT_NAMES[:4])
+    later = ", ".join(name for name in ("BioMarkerKGAgent", "PubMedResearcher", "ScientistsAgent") if name in agents)
+    cohort_block = f"""**FIXED CELL-TYPE COHORTS (MANDATORY — overrides any other omics instruction):**
 If the query is about one of the diseases below and does NOT name a cell type, the plan
 MUST begin with one separate OmicMiningAgent task per listed cell type, in the listed
 order, before any other agent. Each task description MUST contain the exact disease,
@@ -540,40 +543,48 @@ those strings into the same task description, exactly and in double quotes, e.g.
    cell type "malignant cell", control cell type "pulmonary alveolar type 2 cell":
    disease cells vs normal control cells'
 Never merge the cell types into one task and never add or drop a cell type. All later
-tasks (BioMarkerKGAgent, PubMedResearcher, ScientistsAgent, ...) must use the DEGs from
+tasks{f" ({later}, ...)" if later else ""} must use the DEGs from
 every cell type and compare the cell types.
 {fixed_cohorts}
 
-**Available Agents & Capabilities:**
-1. **OmicMiningAgent** - Differential expression analysis\x20
+""" if omics else ""
+    synthesized = " + ".join(source for source, on in (("omics", omics), ("KG", kg), ("literature", pubmed)) if on)
+    # (agent, description, separator to the next block) in the full system's order and spacing
+    blocks = [
+        ("OmicMiningAgent", """**OmicMiningAgent** - Differential expression analysis\x20
    - Returns: sample counts, DEG rankings, log2FC, p-values, volcano plots
-   - ALWAYS run FIRST to ground analysis in actual expression data
-  \x20
-2. **BioMarkerKGAgent** - Knowledge graph traversal for gene neighbors
+   - ALWAYS run FIRST to ground analysis in actual expression data""", "\n  \x20\n"),
+        ("BioMarkerKGAgent", """**BioMarkerKGAgent** - Knowledge graph traversal for gene neighbors
    - Returns: drug interactions, pathway memberships, GO terms, protein interactors
-   - Query for TOP 10-15 DEGs to build gene-pathway-phenotype chains
-  \x20
-3. **PubMedResearcher** - Literature search & citation mining
+   - """ + ("Query for TOP 10-15 DEGs to build gene-pathway-phenotype chains" if omics else
+            "Query 10-15 genes central to the query to build gene-pathway-phenotype chains"), "\n  \x20\n"),
+        ("PubMedResearcher", """**PubMedResearcher** - Literature search & citation mining
    - Returns: relevant publications, existing hypotheses, experimental evidence
    - Search BOTH: (a) disease-specific papers AND (b) gene-mechanism papers
-   - Helps classify hypotheses as confirmatory vs novel
-  \x20
-4. **ScientistsAgent** - Multi-expert hypothesis generation & mechanism synthesis \x20
+   - Helps classify hypotheses as confirmatory vs novel""", "\n  \x20\n"),
+        ("ScientistsAgent", f"""**ScientistsAgent** - Multi-expert hypothesis generation & mechanism synthesis \x20
    - Contains 4 domain experts: Genomics, Neuroscience, Longevity/Biostats, Cancer
    - Returns: multi-perspective mechanistic hypotheses, validation strategies
-   - Synthesizes omics + KG + literature into testable hypotheses via expert panel
+   - Synthesizes {synthesized or "the retrieved evidence"} into testable hypotheses via expert panel
    - **CRITICAL**: This agent provides expert-level scientific reasoning and should be\x20
-     used in EVERY research workflow to generate high-quality hypotheses and validate findings
-
-5. **GoogleSearcher** - Clinical/translational context
+     used in EVERY research workflow to generate high-quality hypotheses and validate findings""", "\n\n"),
+        ("GoogleSearcher", """**GoogleSearcher** - Clinical/translational context
    - Returns: clinical trials, recent developments, therapeutic landscape
-   - Grounds hypotheses in translational relevance
-
-**Mandatory Workflow (for hypothesis-quality reports):**
-- Step 1: OmicMiningAgent → Get DEGs with statistics (establishes data foundation)
-- Step 2: BioMarkerKGAgent → Query top 10-15 DEGs for KG neighbors (builds gene→pathway chains)
-- Step 3: PubMedResearcher → Literature on TOP targets AND pathways (validates & classifies novelty)
-- Step 4: ScientistsAgent → **ALWAYS REQUIRED** - Synthesize mechanisms via expert panel, score hypotheses, propose experiments
+   - Grounds hypotheses in translational relevance""", ""),
+    ]
+    blocks = [(text, separator) for name, text, separator in blocks if name in agents]
+    agents_text = "".join(f"{i}. {text}" + (separator if i < len(blocks) else "")
+                          for i, (text, separator) in enumerate(blocks, 1))
+    steps = [
+        ("OmicMiningAgent", "OmicMiningAgent → Get DEGs with statistics (establishes data foundation)"),
+        ("BioMarkerKGAgent", "BioMarkerKGAgent → Query " + ("top 10-15 DEGs" if omics else "10-15 genes central to the query")
+         + " for KG neighbors (builds gene→pathway chains)"),
+        ("PubMedResearcher", "PubMedResearcher → Literature on TOP targets AND pathways (validates & classifies novelty)"),
+        ("ScientistsAgent", "ScientistsAgent → **ALWAYS REQUIRED** - Synthesize mechanisms via expert panel, score hypotheses, propose experiments"),
+    ]
+    steps_text = "\n".join(f"- Step {i}: {text}" for i, text in
+                           enumerate((text for name, text in steps if name in agents), 1))
+    scientists_policy = """
 
 **IMPORTANT: ScientistsAgent Usage Policy:**
 The ScientistsAgent MUST be included in every research plan. It provides:
@@ -582,22 +593,45 @@ The ScientistsAgent MUST be included in every research plan. It provides:
 - Experimental validation strategies
 - Statistical rigor assessment
 - Cancer biology expertise for any oncology-related queries
-Without the ScientistsAgent, reports lack expert-level scientific interpretation.
+Without the ScientistsAgent, reports lack expert-level scientific interpretation.""" if scientists else ""
+    principles = [
+        ("- Be THOROUGH: Query KG for multiple gene sets (up-regulated, down-regulated, top-ranked)" if omics else
+         "- Be THOROUGH: Query KG for multiple genes central to the query") if kg else None,
+        "- Be GROUNDED: Every hypothesis must trace to specific gene(s) in the " + (
+            "omics data" if omics else "retrieved evidence"),
+        "- Be NOVEL-SEEKING: " + ("Literature search should identify" if pubmed else "Identify") + " what is KNOWN vs what is NEW",
+        "- Be ACTIONABLE: Plan should enable proposing specific validation experiments",
+        "- **ALWAYS USE ScientistsAgent**: Include ScientistsAgent as the final synthesis step in EVERY plan" if scientists else None,
+    ]
+    principles_text = "\n".join(line for line in principles if line)
+    return f"""Create a comprehensive research plan for hypothesis-driven discovery:
+
+Query: {query}
+
+**Goal**: Generate thorough Gene→Pathway→Phenotype grounded hypotheses with literature validation.
+
+{cohort_block}**Available Agents & Capabilities:**
+{agents_text}
+
+**Mandatory Workflow (for hypothesis-quality reports):**
+{steps_text}{scientists_policy}
 
 **Planning Principles:**
-- Be THOROUGH: Query KG for multiple gene sets (up-regulated, down-regulated, top-ranked)
-- Be GROUNDED: Every hypothesis must trace to specific gene(s) in the omics data
-- Be NOVEL-SEEKING: Literature search should identify what is KNOWN vs what is NEW
-- Be ACTIONABLE: Plan should enable proposing specific validation experiments
-- **ALWAYS USE ScientistsAgent**: Include ScientistsAgent as the final synthesis step in EVERY plan"""
+{principles_text}"""
 
 
-PLANNER_SYSTEM_MESSAGE = """You are an expert research planner for biomedical hypothesis discovery.\x20
+def planner_system_message(agents=SUB_AGENT_NAMES):
+    """The planner's system message; an ablation run's omits the sources it does not have."""
+    omics, kg, pubmed = (name in agents for name in SUB_AGENT_NAMES[:3])
+    return f"""You are an expert research planner for biomedical hypothesis discovery.\x20
 Create thorough plans that:
-1. Ground ALL hypotheses in actual omics data
-2. Build explicit Gene→Pathway→Phenotype chains via knowledge graphs
-3. Validate novelty through comprehensive literature search
+1. Ground ALL hypotheses in {"actual omics data" if omics else "the retrieved evidence"}
+2. Build explicit Gene→Pathway→Phenotype chains{" via knowledge graphs" if kg else ""}
+3. Validate novelty {"through comprehensive literature search" if pubmed else "against the retrieved evidence"}
 4. Enable specific, testable experimental proposals"""
+
+
+PLANNER_SYSTEM_MESSAGE = planner_system_message()
 
 # When structured output fails, the planner prompt is sent again with this system message and the
 # JSON format appended
@@ -735,6 +769,17 @@ DISCOVERY_REPLICATION_ROUTES = {
 }
 
 
+def _half_group_size(name, group):
+    """'disease 1,000 metacells analysed (sampled from 8,076) from 31 persons in 1 study': the
+    metacells and persons analysed, and how many there were when the group was sampled down."""
+    studies = f"{len(group['studies'])} {'study' if len(group['studies']) == 1 else 'studies'}"
+    available = group.get("metacells_available", group["metacells"])
+    if available > group["metacells"]:
+        return (f"{name} {group['metacells']:,} metacells analysed (sampled from {available:,}) from "
+                f"{group['persons']:,} persons in {studies}")
+    return f"{name} {group['metacells']:,} metacells from {group['persons']:,} persons in {studies}"
+
+
 def discovery_replication_lines(record):
     """Markdown lines for one omics run's discovery and replication record ([] without one):
     how the halves were formed, their sizes, and the numbers of discovery and replicated genes."""
@@ -742,19 +787,23 @@ def discovery_replication_lines(record):
         return []
     lines = [f"  - discovery and replication: {DISCOVERY_REPLICATION_ROUTES.get(record.get('route'), record.get('route'))}"]
     for half, groups in (record.get("halves") or {}).items():
-        sizes = "; ".join(f"{name} {group['metacells']:,} metacells from {group['persons']:,} persons in "
-                          f"{len(group['studies'])} {'study' if len(group['studies']) == 1 else 'studies'}"
-                          for name, group in groups.items())
+        sizes = "; ".join(_half_group_size(name, group) for name, group in groups.items())
         lines.append(f"    - {half} half: {sizes}")
-    lines.append(f"    - {record['tested_genes']:,} genes tested; {record['discovery_genes']:,} discovery genes "
-                 f"(FDR < {record['fdr']:g} in the discovery half), "
+    p = record["p_value_threshold"]
+    lines.append(f"    - {record['tested_genes']:,} genes tested in the discovery half; {record['discovery_genes']:,} discovery genes "
+                 f"(p < {p:g} in the discovery half), "
                  f"{record['discovery_genes_tested_in_replication']:,} of them tested in the replication half; "
                  f"{record['same_direction']:,} have the same direction there; "
                  f"{record['replicated_genes']:,} replicated "
-                 f"(same direction and FDR < {record['fdr']:g} among the discovery genes): "
+                 f"(same direction and p < {p:g} in the replication half; no multiple-testing correction): "
                  f"{record['replicated_up']:,} up, {record['replicated_down']:,} down")
+    if record.get("opposite_direction_significant") is not None:
+        lines.append(f"    - {record['opposite_direction_significant']:,} discovery genes reached p < {p:g} in the "
+                     "replication half in the OPPOSITE direction. Report this number next to the replicated "
+                     "count: genes without a real effect pass in either direction about equally often, so it "
+                     "is a rough measure of how many replicated genes could pass without one")
     lines.append("    - this cohort's differentially expressed genes are the replicated genes only: report "
-                 "these counts, call the genes replicated, and give their fold change and FDR as listed "
+                 "these counts, call the genes replicated, and give their fold change and p-value as listed "
                  "(replication half)")
     return lines
 
@@ -793,53 +842,97 @@ def omic_cohorts_section(omic_runs):
 
 def volcano_section(volcanoes):
     """Each disease-vs-normal cohort's volcano plot and the numbers it shows ("" if none).
-    volcanoes: per cohort, a dict with name, figure (path relative to the report), genes, fdr (the
-    plot's FDR line), up, down, median_abs_log2fc and max_abs_log2fc (finite values of the genes below
-    the line), infinite_log2fc (genes with mean 0 in one group; optional), label_rule, and
-    labeled: (gene, log2FC, FDR, direction) of each labeled point."""
+    volcanoes: per cohort, a dict with name, figure (path relative to the report), genes, p (the
+    plot's p-value line), up, down, median_abs_log2fc and max_abs_log2fc (finite values of the genes
+    below the line), infinite_log2fc (genes with mean 0 in one group; optional), label_rule, and
+    labeled: (gene, log2FC, p-value, direction) of each labeled point."""
     if not volcanoes:
         return ""
     lines = []
     for v in volcanoes:
         lines.append(f"- {v['name']}: {v['figure']}")
         if v.get("half"):
-            lines.append(f"  - this plot shows the {v['half']} half only, with that half's own FDR over all "
-                         "genes; the cohort's result is its replicated genes (Omics Cohorts above), and only "
-                         "replicated genes are labeled. Say so when you interpret the plot.")
-        lines.append(f"  - {v['genes']:,} genes tested; FDR < {v['fdr']:g}: {v['up']:,} up and "
+            lines.append(f"  - this plot shows the {v['half']} half only, with that half's own p-values; the "
+                         "cohort's result is its replicated genes (Omics Cohorts above), and only replicated "
+                         "genes are labeled. Say so when you interpret the plot.")
+        lines.append(f"  - {v['genes']:,} genes tested; p < {v['p']:g}: {v['up']:,} up and "
                      f"{v['down']:,} down; |log2FC| of these genes: median {v['median_abs_log2fc']:.2f}, "
                      f"largest {v['max_abs_log2fc']:.2f}")
         if v.get("infinite_log2fc"):
             lines.append(f"  - {v['infinite_log2fc']:,} genes have mean 0 in one group (infinite log2FC) "
                          "and are drawn at the axis edge")
-        labeled = "; ".join(f"{gene} ({log2fc:+.2f}, FDR {fdr:.2g}, {direction})"
-                            for gene, log2fc, fdr, direction in v["labeled"])
+        labeled = "; ".join(f"{gene} ({log2fc:+.2f}, p {p:.2g}, {direction})"
+                            for gene, log2fc, p, direction in v["labeled"])
         lines.append(f"  - labeled genes ({v['label_rule']}): {labeled or 'none'}")
     return (
         "\n## Volcano Plots (computed from each cohort's differential expression table)\n"
         "Each plot shows every tested gene: log2 of the ratio of mean expression (disease / normal) on "
         "the x axis (genes beyond the 10th most extreme value on each side, including infinite ones, "
         "are drawn at the axis edge as triangles), "
-        "-log10 BH-adjusted P on the y axis. A gene is colored when its FDR is below the dashed line "
-        "(red up, blue down), whatever its fold change; the counts printed in the plot are the counts "
-        "below. In Step 1, embed each cell type's volcano plot with the path given here, next to its "
-        "DEG table, and interpret it in 3-5 sentences using only these numbers: how many genes pass "
-        "the FDR line in each direction, how large their fold changes are, and which labeled genes go "
-        "up or down. A very small FDR with a small fold change is a small, consistent shift, not a "
-        "large effect.\n"
+        "-log10 raw P on the y axis (no multiple-testing correction). A gene is colored when its p-value "
+        "is below the dashed line (red up, blue down), whatever its fold change; the counts printed in "
+        "the plot are the counts below. In Step 1, embed each cell type's volcano plot with the path given "
+        "here, next to its DEG table, and interpret it in 3-5 sentences using only these numbers: how many "
+        "genes pass the p-value line in each direction, how large their fold changes are, and which "
+        "labeled genes go up or down. Metacells of the same person are not independent, so these p-values "
+        "are optimistic: present the colored counts as nominal, not as a count of true changes. A very small "
+        "p-value with a small fold change is a small, consistent shift, not a large effect.\n"
+        + "\n".join(lines) + "\n"
+    )
+
+
+def discovery_replication_section(facts):
+    """Each discovery and replication run's figure and the numbers it shows ("" if none). facts: per
+    cohort, a dict with name, figure (path relative to the report), p_value_threshold, the gene counts
+    of discovery_replication.replicate, and pearson_r_discovery_genes / pearson_r_all_genes with
+    discovery_genes_plotted / genes_plotted (discovery_replication_plot.agreement)."""
+    if not facts:
+        return ""
+    lines = []
+    for f in facts:
+        p = f["p_value_threshold"]
+        all_r = f.get("pearson_r_all_genes")
+        lines.append(f"- {f['name']}: {f['figure']}")
+        lines.append(f"  - Pearson r of the two halves' log2FC over the {f['discovery_genes_plotted']:,} discovery "
+                     f"genes: {f['pearson_r_discovery_genes']:.2f}"
+                     + (f"; over all {f['genes_plotted']:,} genes tested in both halves: {all_r:.2f}"
+                        if all_r is not None else ""))
+        lines.append(f"  - {f['discovery_genes']:,} discovery genes (p < {p:g} in the discovery half); "
+                     f"{f['same_direction']:,} have the same direction in the replication half; "
+                     f"{f['replicated_genes']:,} replicated (p < {p:g} there too): {f['replicated_up']:,} up, "
+                     f"{f['replicated_down']:,} down; {f['opposite_direction_significant']:,} reached "
+                     f"p < {p:g} in the opposite direction")
+    return (
+        "\n## Discovery and Replication Figures (computed from both halves' differential expression)\n"
+        "Each figure plots every gene tested in both halves: its log2 fold change in the discovery half "
+        "(x axis) against the replication half (y axis), limma's covariate-adjusted estimate. Grey: other "
+        "genes; light blue: discovery genes that did not replicate; dark blue: replicated genes (p < 0.05 in "
+        "both halves, same direction). Points in the upper-right and lower-left quadrants changed in the "
+        "same direction in both halves. The title's r is over the discovery genes. In Step 1, under a "
+        "subheading \"Discovery and Replication\", embed each cell type's figure with the path given here "
+        "and interpret it in 3-4 sentences using only these numbers: how strongly the halves agree (r), "
+        "how many discovery genes kept their direction and how many replicated, and the opposite-direction "
+        "count as a rough measure of how many replicated genes could pass without a real effect. A "
+        "moderate r with small fold changes means consistent but small shifts. Do not call the replicated "
+        "genes validated or confirmed beyond this cohort: both halves come from the same atlas.\n"
         + "\n".join(lines) + "\n"
     )
 
 
 def sex_stratified_section(sex):
-    """The AD sex-stratified figure and its numbers ("" if the stage did not run). sex: either
-    {"error": message} or a dict with figure (path relative to the report), fdr, lfc and cohorts:
-    per cohort a dict with name, metacells ((group, count) pairs), genes, pearson_r, counts (figure
-    category -> genes), one_sex_only, one_sex_same_sign, one_sex_interaction, interaction_genes and
-    top_interaction: (gene, log2FC in females, log2FC in males, interaction FDR)."""
+    """The sex-stratified figure of a case-study disease and its numbers ("" if the stage did not run).
+    sex: either {"error": message} or a dict with figure (path relative to the report), fdr, lfc and
+    cohorts: per cohort a dict with name, metacells ((group, count) pairs), genes, pearson_r, counts
+    (figure category -> genes), one_sex_only, one_sex_same_sign, one_sex_interaction,
+    interaction_genes, top_interaction: (gene, log2FC in females, log2FC in males, interaction FDR)
+    and dataset_term (False where the model has no source-dataset term). label and disease name the
+    stage's disease (default: AD); borrowed_controls marks cohorts whose controls come from other
+    studies. For AD the text is the one the AD-only stage produced."""
     if not sex:
         return ""
-    header = "\n## Sex-Stratified Differential Expression (Alzheimer's disease cohorts)\n"
+    label = sex.get("label", "AD")
+    disease = sex.get("disease", "Alzheimer's disease")
+    header = f"\n## Sex-Stratified Differential Expression ({disease} cohorts)\n"
     if sex.get("error"):
         return (header + f"The sex-stratified models did not finish ({sex['error']}). In the report, "
                 "state that this analysis is missing; do not describe its results.\n")
@@ -862,12 +955,37 @@ def sex_stratified_section(sex):
                         for gene, female, male, q in c["top_interaction"])
         lines.append(f"  - sex-by-disease interaction FDR < {fdr:g}: {c['interaction_genes']:,} genes; "
                      f"strongest: {top or 'none'}")
+    # The model's dataset term: sex_stratified_de.R leaves it out where the datasets cannot be
+    # separated from the four groups (controls from other studies)
+    with_term = [c["name"] for c in sex["cohorts"] if c.get("dataset_term", True)]
+    without_term = [c["name"] for c in sex["cohorts"] if not c.get("dataset_term", True)]
+    if not without_term:
+        adjustment = "adjusted for source dataset"
+    elif not with_term:
+        adjustment = ("with no source-dataset term, because the datasets cannot be separated from the "
+                      "four groups")
+    else:
+        adjustment = (f"adjusted for source dataset in {', '.join(with_term)}; with no source-dataset "
+                      f"term in {', '.join(without_term)}, where the datasets cannot be separated from "
+                      "the four groups")
+    other_studies = ""
+    if sex.get("borrowed_controls"):
+        other_studies = (
+            f"- in these cohorts the normal metacells come from other studies than the {label} "
+            f"metacells. A sex difference in the {label} effect can therefore not be separated from "
+            "differences between the studies, for example in their proportions of women and men. "
+            "State this limit once;\n")
+    # Only when the models were fitted with a detection filter (sex_stratified_de.R's min_detection)
+    detection = ""
+    if sex.get("min_detection"):
+        detection = (f" Genes with a count in fewer than {100 * sex['min_detection']:g}% of a cohort's "
+                     "metacells were left out of its model.")
     return (
         header +
-        "Each AD cohort above was refit with one model of four groups (AD and normal, each female "
-        "and male; adjusted for source dataset). It estimates the AD-vs-normal log2 fold change in "
+        f"Each {label} cohort above was refit with one model of four groups ({label} and normal, each female "
+        f"and male; {adjustment}). It estimates the {label}-vs-normal log2 fold change in "
         "females and in males separately and tests whether the two differ (sex-by-disease "
-        f"interaction). Figure: {sex['figure']}. One panel per cell type plots each gene's log2FC in "
+        f"interaction).{detection} Figure: {sex['figure']}. One panel per cell type plots each gene's log2FC in "
         "females (x axis) against males (y axis). A gene is colored in a sex when FDR < "
         f"{fdr:g} and |log2FC| >= {lfc:g} there: purple both up, dark grey both down, orange "
         "discordant (both, opposite signs), red/salmon female-specific up/down and blue/light blue "
@@ -879,8 +997,9 @@ def sex_stratified_section(sex):
         "direction against the discordant ones;\n"
         "- \"female-specific\" and \"male-specific\" genes passed the cutoffs in one sex but not the "
         "other. That can reflect fewer metacells in one sex rather than a different effect, above all "
-        "when the gene has the same sign in the other sex. Call a gene's AD effect sex-dependent only "
+        f"when the gene has the same sign in the other sex. Call a gene's {label} effect sex-dependent only "
         f"if its interaction FDR < {fdr:g};\n"
+        + other_studies +
         "- the genes with the strongest sex-by-disease interaction, with their log2FC in each sex.\n"
         "Present sex-dependent genes as exploratory findings.\n"
         + "\n".join(lines) + "\n"
@@ -906,16 +1025,19 @@ def missing_tasks_section(failed_tasks, not_run):
 
 
 def reporter_prompt(query, completed_tasks, cohort_section, missing_section, omic_figure_section,
-                    volcano_figure_section="", sex_section=""):
+                    volcano_figure_section="", sex_section="", replication_section="", agents=SUB_AGENT_NAMES):
     """completed_tasks: the plan's completed tasks; the sections: omic_cohorts_section,
-    missing_tasks_section, omic_figures_section, volcano_section and sex_stratified_section."""
+    missing_tasks_section, omic_figures_section, volcano_section, sex_stratified_section and
+    discovery_replication_section. agents: the sub-agents of this run; an ablation run leaves some out,
+    and the report structure then drops the steps built on them (with all of them the text is the full
+    system's; step numbers stay fixed)."""
+    omics, kg, pubmed = (name in agents for name in SUB_AGENT_NAMES[:3])
     task_results = [{"task_id": task["id"], "description": task["description"],
                      "agent": task["assigned_agent"], "result": task.get("result", "")}
                     for task in completed_tasks]
 
-    return f"""Generate a comprehensive research report for a graduate-level biomedical audience.
-
-## DATA PROVENANCE (DO NOT MISCHARACTERIZE)
+    if omics:
+        provenance = """## DATA PROVENANCE (DO NOT MISCHARACTERIZE)
 The omics results come from a COHORT of SINGLE-CELL RNA-seq (scRNA-seq) data
 drawn from a metacell atlas. Samples in the differential expression analysis are
 METACELLS (aggregates of cells of one cell type; the omics tool result's
@@ -923,19 +1045,31 @@ METACELLS (aggregates of cells of one cell type; the omics tool result's
 RNA-seq libraries. Describe
 the analysis as single-cell at metacell level throughout the report, and give
 sample counts as metacells. Inspect the `data_type`, `sample_unit` and
-`label_column` fields of the omics tool result to confirm.
+`label_column` fields of the omics tool result to confirm."""
+        gene_anchor = "At least 1 gene symbol (e.g., BDP1, COX7C, FKBP1A)"
+        fit_to_evidence = "How well does it explain the omics findings (DEGs, enrichment)?"
+    else:
+        provenance = """## EVIDENCE SOURCES
+No omics analysis was run for this report. Base every finding on the results of the
+agents below, and name the source of each claim."""
+        gene_anchor = "At least 1 gene, with the retrieved evidence that supports it"
+        fit_to_evidence = "How well does it explain the retrieved evidence?"
+    step_kg = ("""### Step 2: Knowledge Graph Analysis \x20
+- First-neighbor nodes of """ + ("top DEGs" if omics else "the candidate genes") + """ from knowledge graph
+- Categorize neighbors: Drugs, Pathways, GO Terms, Diseases
+- Highlight potential drug targets and pathway connections
 
-## Research Question:
-{query}
+""") if kg else ""
+    step_literature = ("""### Step 3: Literature-Validated Targets
+""" + ("""- Targets found in both DEGs AND literature
+- **Intersection Table**: Genes supported by both omics and literature""" if omics else
+       """- Targets supported by both the retrieved evidence and the literature
+- **Intersection Table**: Genes supported by both sources""") + """
+- For each validated target: brief literature summary with citations
 
-## Task Results:
-{json.dumps(task_results, indent=2, default=str)}
-{cohort_section}{missing_section}{omic_figure_section}{volcano_figure_section}{sex_section}
----
-
-## REPORT STRUCTURE (Follow this order):
-
-### Step 1: scRNA-seq Cohort Analysis Summary
+""") if pubmed else ""
+    if omics:
+        steps_1_to_4 = """### Step 1: scRNA-seq Cohort Analysis Summary
 - State the data type explicitly as single-cell RNA-seq (scRNA-seq) cohort
 - Report the label column used (e.g., "disease" → disease vs normal cells;
   "gender" → female vs male cells)
@@ -944,26 +1078,20 @@ sample counts as metacells. Inspect the `data_type`, `sample_unit` and
   do not present them as markers, discriminators or disease-related genes
 - Number of DEGs identified (upregulated/downregulated). For a cohort with a "discovery and
   replication" entry under Omics Cohorts, these are the replicated genes: state how the two
-  halves were formed, the number of discovery genes and the number replicated
-- **Top DEGs Table** (ranked by p-value/FDR): Show top 10-15 genes with:
-  | Rank | Gene | log2FC | FDR | Direction |
+  halves were formed, the number of discovery genes and the number replicated, and that both
+  steps use p < 0.05 without multiple-testing correction
+- **Discovery and replication figure**: if "Discovery and Replication Figures" is present above,
+  embed and interpret each cell type's figure as that section says
+- **Top DEGs Table** (ranked by p-value): Show top 10-15 genes with:
+  | Rank | Gene | log2FC | p-value | Direction |
+  (for replicated genes: the replication half's log2FC and p-value)
 - Note: Full gene list saved to differential_expression/ folder
 - **Volcano plot**: embed and interpret each cell type's volcano plot as "Volcano Plots" above
   says (if that section is present)
 - **Sex-stratified DE**: if "Sex-Stratified Differential Expression" is present above, add the
   subsection it asks for after this step
 
-### Step 2: Knowledge Graph Analysis \x20
-- First-neighbor nodes of top DEGs from knowledge graph
-- Categorize neighbors: Drugs, Pathways, GO Terms, Diseases
-- Highlight potential drug targets and pathway connections
-
-### Step 3: Literature-Validated Targets
-- Targets found in both DEGs AND literature
-- **Intersection Table**: Genes supported by both omics and literature
-- For each validated target: brief literature summary with citations
-
-### Step 4: Pathway Enrichment Analysis
+""" + step_kg + step_literature + """### Step 4: Pathway Enrichment Analysis
 - For each cell type and direction, report the enriched terms listed under
   "Pathway Enrichment (computed by Enrichr)" above, with their adjusted p-values.
   These are the only enrichment results; do not add terms that are not listed.
@@ -972,7 +1100,32 @@ sample counts as metacells. Inspect the `data_type`, `sample_unit` and
 - **Embed pathway plots** if available:
   - ![KEGG Dotplot](plots/kegg_dotplot.png)
   - ![Pathway Combined](plots/pathway_combined_plot.png)
-- Discuss biological significance of enriched pathways
+- Discuss biological significance of enriched pathways"""
+    else:
+        steps_1_to_4 = """### Step 1: Candidate Genes and Pathways
+- The genes and pathways the retrieved evidence points to, each with its source
+  (knowledge graph, literature with DOI/PMID, web, expert synthesis)
+- **Candidate Gene Table** (10-15 genes): | Gene | Evidence | Source |
+
+""" + step_kg + step_literature + """### Step 4: Pathway Analysis
+- Pathways named in the retrieved evidence, with their source. No enrichment
+  analysis was run; do not report enrichment statistics."""
+
+    return f"""Generate a comprehensive research report for a graduate-level biomedical audience.
+
+{provenance}
+
+## Research Question:
+{query}
+
+## Task Results:
+{json.dumps(task_results, indent=2, default=str)}
+{cohort_section}{missing_section}{omic_figure_section}{replication_section}{volcano_figure_section}{sex_section}
+---
+
+## REPORT STRUCTURE (Follow this order):
+
+{steps_1_to_4}
 
 ### Step 5: Gene-Anchored Mechanistic Hypotheses (REQUIRED FORMAT)
 
@@ -982,13 +1135,13 @@ Generate 3-5 ranked hypotheses. **EACH hypothesis MUST include**:
 | Field | Required Content |
 |-------|------------------|
 | **Rank & Title** | e.g., "Rank 1: BDP1-Driven Translational Reprogramming" |
-| **Gene Anchor(s)** | At least 1 gene symbol (e.g., BDP1, COX7C, FKBP1A) |
+| **Gene Anchor(s)** | {gene_anchor} |
 | **Pathway/Module** | Named pathway (e.g., RNA Pol III transcription, oxidative phosphorylation, mTOR signaling) |
 | **Mechanistic Chain** | Gene → Pathway dysregulation → Intermediate biology → Phenotype |
 | **Total Score** | X/100 using rubric below |
 
 **5.2 Scoring Rubric (compute for each hypothesis)**
-- **Fit-to-Evidence (0-30)**: How well does it explain the omics findings (DEGs, enrichment)?
+- **Fit-to-Evidence (0-30)**: {fit_to_evidence}
 - **Mechanistic Plausibility (0-20)**: Biological coherence with known pathways
 - **Testability (0-15)**: Clear predictions; accessible validation methods
 - **Novelty (0-10)**: Beyond generic findings; what's NEW vs. literature?

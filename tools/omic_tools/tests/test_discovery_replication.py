@@ -10,8 +10,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from discovery_replication import (assign_across_studies, assign_same_study, benjamini_hochberg,  # noqa: E402
-                                   replicate)
+from discovery_replication import (analysed_halves, assign_across_studies, assign_same_study,  # noqa: E402
+                                   benjamini_hochberg, replicate)
 from donor_sampling import sample_discovery_replication  # noqa: E402
 
 ALIAS = {"cell_type": "CMT_name", "disease": "disease_BMG_name"}
@@ -110,21 +110,57 @@ def limma_table(genes):
                           "adj.P.Val": q} for g, t, p, q in genes])
 
 
-def test_replicate_needs_same_direction_and_fdr_among_discovery_genes():
-    discovery = limma_table([("UP", 5, 1e-6, 1e-4), ("FLIP", 5, 1e-6, 1e-4), ("WEAK", 5, 1e-6, 1e-4),
-                             ("DOWN", -5, 1e-6, 1e-4), ("GONE", 5, 1e-6, 1e-4), ("NOTDISC", 5, 0.2, 0.6)])
-    replication = limma_table([("UP", 4, 0.001, 0.9), ("FLIP", -4, 0.001, 0.9), ("WEAK", 1, 0.6, 0.9),
-                               ("DOWN", -4, 0.002, 0.9), ("NOTDISC", 6, 1e-9, 1e-6)])
+def test_replicate_needs_same_direction_and_raw_p_in_both_halves():
+    # Adjusted p-values are deliberately large: the rule reads raw P.Value only
+    discovery = limma_table([("UP", 5, 1e-6, 0.9), ("FLIP", 5, 1e-6, 0.9), ("WEAK", 5, 1e-6, 0.9),
+                             ("DOWN", -5, 0.04, 0.9), ("GONE", 5, 1e-6, 0.9), ("NOTDISC", 5, 0.06, 0.06),
+                             ("EDGE", 5, 0.049, 0.9)])
+    replication = limma_table([("UP", 4, 0.001, 0.9), ("FLIP", -4, 0.001, 0.9), ("WEAK", 1, 0.06, 0.9),
+                               ("DOWN", -4, 0.03, 0.9), ("NOTDISC", 6, 1e-9, 1e-6), ("EDGE", 2, 0.049, 0.9)])
     table, summary = replicate(discovery, replication)
     replicated = set(table.loc[table["replicated"], "Gene"])
-    # FDR is over the four discovery genes the replication half tested, not its own genome-wide FDR
-    assert replicated == {"UP", "DOWN"}
-    assert "NOTDISC" not in set(table["Gene"])
-    assert summary["discovery_genes"] == 5
-    assert summary["discovery_genes_tested_in_replication"] == 4
-    assert summary["same_direction"] == 3
-    assert (summary["replicated_up"], summary["replicated_down"]) == (1, 1)
-    assert table.set_index("Gene").loc["UP", "replication_FDR"] == pytest.approx(0.001 * 4 / 2)
+    assert replicated == {"UP", "DOWN", "EDGE"}
+    assert "NOTDISC" not in set(table["Gene"])  # p 0.06 in the discovery half
+    assert summary["discovery_genes"] == 6
+    assert summary["discovery_genes_tested_in_replication"] == 5
+    assert summary["same_direction"] == 4
+    assert summary["opposite_direction_significant"] == 1  # FLIP
+    assert (summary["replicated_up"], summary["replicated_down"]) == (2, 1)
+    assert summary["p_value_threshold"] == 0.05
+    # The replication FDR is kept for reference: BH over the five discovery genes it tested
+    assert table.set_index("Gene").loc["UP", "replication_FDR"] == pytest.approx(0.001 * 5 / 2)
+
+
+def test_replicated_genes_are_the_same_direction_overlap_of_the_two_p_lists():
+    rng = np.random.default_rng(0)
+    genes = [f"G{i}" for i in range(400)]
+    discovery = limma_table([(g, t, p, 1.0) for g, t, p in zip(genes, rng.normal(size=400), rng.uniform(size=400))])
+    replication = limma_table([(g, t, p, 1.0) for g, t, p in zip(genes, rng.normal(size=400), rng.uniform(size=400))])
+    table, _ = replicate(discovery, replication, alpha=0.2)
+
+    def lists(frame):
+        sig = frame.loc[frame["P.Value"] < 0.2]
+        return set(sig.loc[sig["t"] > 0, "Gene"]), set(sig.loc[sig["t"] < 0, "Gene"])
+
+    (d_up, d_down), (r_up, r_down) = lists(discovery), lists(replication)
+    assert set(table.loc[table["replicated"], "Gene"]) == (d_up & r_up) | (d_down & r_down)
+
+
+def test_agreement_and_figure(tmp_path):
+    from discovery_replication_plot import agreement, plot_discovery_vs_replication
+    discovery = limma_table([("A", 5, 1e-6, 1), ("B", -5, 1e-6, 1), ("C", 4, 0.01, 1), ("D", 1, 0.5, 1),
+                             ("E", -1, 0.6, 1)])
+    replication = limma_table([("A", 4, 1e-4, 1), ("B", -3, 1e-3, 1), ("C", -2, 0.3, 1), ("D", 1, 0.5, 1)])
+    table, _ = replicate(discovery, replication)
+    points, stats = agreement(discovery, replication, table)
+    # E is not tested in the replication half; logFC_limma = t / 10 in limma_table
+    assert set(points["Gene"]) == {"A", "B", "C", "D"}
+    assert points.set_index("Gene")["replicated"].to_dict() == {"A": True, "B": True, "C": False, "D": False}
+    assert stats["discovery_genes_plotted"] == 3 and stats["genes_plotted"] == 4
+    assert stats["pearson_r_discovery_genes"] == pytest.approx(np.corrcoef([0.5, -0.5, 0.4], [0.4, -0.3, -0.2])[0, 1])
+    png, pdf = plot_discovery_vs_replication(points, stats, str(tmp_path / "sub" / "fig"),
+                                             labels={"discovery": "S1", "replication": "S2, S3"})
+    assert Path(png).stat().st_size > 0 and Path(pdf).stat().st_size > 0
 
 
 def test_replicate_with_no_discovery_gene():
@@ -158,6 +194,21 @@ def test_sampler_marks_two_halves_and_caps_each_group_of_each_half():
     assert (counts == 10).all() and len(counts) == 4
     # A person, and here a study, is in one half only
     assert selected.groupby("dataset_id")["analysis_half"].nunique().eq(1).all()
+    # The record gives the metacells and persons analysed (sampled down), and what was available
+    halves = analysed_halves(summary)
+    for half, group in [(h, g) for h in ("discovery", "replication") for g in ("disease", "control")]:
+        record, chosen = halves[half][group], selected.loc[(selected["analysis_half"] == half)
+                                                           & (selected["disease_BMG_name"] == ("AD" if group == "disease" else "normal"))]
+        assert record["metacells"] == len(chosen) == 10 and record["metacells_available"] == 24
+        assert record["persons"] == chosen["donor_id"].nunique() and record["persons_available"] == 4
+        assert record["studies"] == sorted(chosen["dataset_id"].unique())
+
+
+def test_analysed_halves_without_sampling_keeps_the_design_counts():
+    design = {"halves": {"discovery": {"disease": {"studies": ["A"], "metacells": 5, "persons": 2}}}}
+    assert analysed_halves({"design": design}) == {"discovery": {"disease": {
+        "studies": ["A"], "metacells": 5, "persons": 2, "metacells_available": 5, "persons_available": 2}}}
+    assert analysed_halves({}) == {}
 
 
 def test_sampler_takes_controls_from_other_studies_only_when_allowed():

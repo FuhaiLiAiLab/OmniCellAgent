@@ -66,6 +66,23 @@ def _checked(assignment, groups, min_metacells, design):
     return assignment, design
 
 
+def analysed_halves(sampling_summary):
+    """Per half and group: the design's studies, and the metacells and persons analysed.
+
+    The design (_checked) counts every metacell a half could use; a group above the per-group
+    sample size is sampled down, so the analysed numbers are the sampling summary's "selected"
+    and "persons_selected". The design's counts are kept as metacells_available and
+    persons_available."""
+    selected = sampling_summary.get("halves") or {}
+    design = (sampling_summary.get("design") or {}).get("halves") or {}
+    return {half: {name: {"studies": group["studies"],
+                          "metacells": selected.get(half, {}).get(name, {}).get("selected", group["metacells"]),
+                          "persons": selected.get(half, {}).get(name, {}).get("persons_selected", group["persons"]),
+                          "metacells_available": group["metacells"], "persons_available": group["persons"]}
+                   for name, group in groups.items()}
+            for half, groups in design.items()}
+
+
 def assign_same_study(disease, control, min_metacells):
     """Halves from the studies that hold both groups.
 
@@ -166,23 +183,28 @@ def benjamini_hochberg(p_values):
     return adjusted
 
 
-def replicate(discovery, replication, fdr=0.05):
+def replicate(discovery, replication, alpha=0.05):
     """Discovery genes and whether the replication half confirms them.
 
     discovery and replication are the limma tables of the two halves (run_casestudy.R
     DE_results_table.csv: Gene, logFC, logFC_limma, t, P.Value, adj.P.Val). Discovery genes
-    have adj.P.Val < fdr in the discovery half, over all tested genes. A discovery gene is
-    replicated when the replication half has the same direction (the sign of limma's t,
-    the statistic the p-value tests) and a Benjamini-Hochberg adjusted p-value below fdr
-    over the discovery genes only.
+    have a raw P.Value < alpha in the discovery half. A discovery gene is replicated when the
+    replication half has the same direction (the sign of limma's t, the statistic the
+    p-value tests) and a raw P.Value < alpha: the genes significant in both halves in the
+    same direction (Bogomolov & Heller 2023, Statistical Science 38(4), section 2). No
+    multiple-testing correction is applied across genes. The FDR columns are kept for
+    reference only: discovery_FDR is the discovery half's BH over all tested genes,
+    replication_FDR is BH over the discovery genes in the replication half.
 
     Return (table, summary): one row per discovery gene, replicated genes first by
     replication p-value, and the counts. R tests a gene only where it varies, so a
     discovery gene can be untested in the replication half; it is then not replicated and
-    takes no part in the replication half's FDR.
+    takes no part in the replication half's FDR. summary["opposite_direction_significant"]
+    counts discovery genes with P.Value < alpha in the replication half but the opposite
+    direction: under the same rule these are errors, a yardstick for the replicated count.
     """
     d = discovery.set_index("Gene")
-    d = d.loc[(d["adj.P.Val"] < fdr).to_numpy()]
+    d = d.loc[(d["P.Value"] < alpha).to_numpy()]
     genes = d.index
     # Rows of untested genes are missing values
     r = replication.set_index("Gene").reindex(genes)
@@ -203,18 +225,20 @@ def replicate(discovery, replication, fdr=0.05):
         "tested_in_replication": tested,
         "same_direction": tested & (np.sign(d["t"].to_numpy()) == np.sign(r["t"].to_numpy())),
     })
-    table["replicated"] = table["same_direction"] & (table["replication_FDR"] < fdr)
+    table["replicated"] = table["same_direction"] & (table["replication_p_value"] < alpha)
     table = table.sort_values(["replicated", "replication_p_value", "Gene"],
                               ascending=[False, True, True], ignore_index=True)
     replicated = table.loc[table["replicated"]]
     summary = {
-        "rule": (f"discovery: FDR < {fdr:g} over all tested genes; replicated: same direction and "
-                 f"FDR < {fdr:g} over the discovery genes in the replication half"),
-        "fdr": fdr,
+        "rule": (f"discovery: P.Value < {alpha:g}; replicated: same direction (sign of limma's t) and "
+                 f"P.Value < {alpha:g} in the replication half; no multiple-testing correction"),
+        "p_value_threshold": alpha,
         "tested_genes": int(len(discovery)),
         "discovery_genes": int(len(table)),
         "discovery_genes_tested_in_replication": int(tested.sum()),
         "same_direction": int(table["same_direction"].sum()),
+        "opposite_direction_significant": int((table["tested_in_replication"] & ~table["same_direction"]
+                                               & (table["replication_p_value"] < alpha)).sum()),
         "replicated_genes": int(len(replicated)),
         "replicated_up": int((replicated["direction"] == "up").sum()),
         "replicated_down": int((replicated["direction"] == "down").sum()),

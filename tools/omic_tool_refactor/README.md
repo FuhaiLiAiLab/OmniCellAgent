@@ -15,9 +15,9 @@ It writes the same files and returns the same result as the agent's workflow (br
 
 1. **Two halves, no shared person.** Studies with at least 10 metacells and 2 persons in both AD and normal are usable. With two or more, the one with the most persons is the **discovery** half and the rest form the **replication** half. With one, its persons are split between the halves. With none, nothing is run.
 2. **Same DE in each half:** limma on log2(CP10K + 1), `~ group + chrY_score (+ dataset)`, BH FDR.
-3. **Discovery genes:** FDR < 0.05 in the discovery half.
-4. **Replicated genes:** discovery genes that, in the replication half, change in the same direction and have FDR < 0.05, counted over the discovery genes only.
-5. **Output:** the top-level `differential_expression/significant_*.csv` files hold the replicated genes only, in the old seven-column format, with the replication half's statistics. Enrichment uses the same genes. Both halves' full tables are in `discovery/` and `replication/`. `differential_expression/discovery_replication_genes.csv` lists every discovery gene with both halves' statistics. The top-level figures show the replication half.
+3. **Discovery genes:** raw p < 0.05 in the discovery half.
+4. **Replicated genes:** discovery genes that, in the replication half, change in the same direction and have raw p < 0.05. No multiple-testing correction (since 2026-11-19; before, FDR < 0.05 in both steps).
+5. **Output:** the top-level `differential_expression/significant_*.csv` files hold the replicated genes only, in the old seven-column format, with the replication half's statistics, ordered by p-value. Enrichment uses the same genes. Both halves' full tables are in `discovery/` and `replication/`. `differential_expression/discovery_replication_genes.csv` lists every discovery gene with both halves' statistics. The top-level figures show the replication half; the volcano uses raw p. `discovery_replication/discovery_vs_replication_log2fc.png` plots each gene's log2FC in the two halves.
 
 The top-level `differential_expression/` no longer has `unpaired_differential_expression_results.csv`. Details and caveats: `DISCOVERY_REPLICATION.md`.
 
@@ -123,9 +123,9 @@ It also needs:
 | minimum per group and half | 10 metacells, 2 persons | `donor_sampling.MIN_METACELLS_PER_GROUP`, `discovery_replication.MIN_PERSONS_PER_GROUP` |
 | sampling seed | 42 | `omic_fetch_analysis_workflow.py` |
 | normalisation | counts per 10,000 (CP10K) per metacell; DE uses log2(CP10K + 1) | workflow, `run_casestudy.R` |
-| DE significance | Benjamini–Hochberg FDR < 0.05 | `omic_analysis_components.py` → `run_casestudy.R` |
-| genes per significant-gene table | at most 1,000 | same |
-| figure thresholds | FDR < 0.05, no fold-change cutoff (volcano colours); 10 labels per direction from `ad_label_genes.tsv` (volcano); top 100 genes (PCA); top 20 (correlation plot); 999 permutations (PERMANOVA) | `run_casestudy.R` |
+| DE significance | each half's own tables: Benjamini–Hochberg FDR < 0.05; replicated genes: raw p < 0.05 in both halves, same direction (see `DISCOVERY_REPLICATION.md`) | `omic_analysis_components.py` → `run_casestudy.R` |
+| genes per significant-gene table | at most 1,000, ordered by the replication half's p-value | same |
+| figure thresholds | raw p < 0.05, no fold-change cutoff (volcano y axis and colours); 10 labels per direction from `ad_label_genes.tsv` (volcano); top 100 genes (PCA); top 20 (correlation plot); 999 permutations (PERMANOVA) | `run_casestudy.R` |
 | Enrichr | 14 libraries; 50 best terms saved per library; 60 s per request | `omic_analysis_components.py`, `enrichr_client.py` |
 | R time limit | 3,600 s per call | workflow |
 

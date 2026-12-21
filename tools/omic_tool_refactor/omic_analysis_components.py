@@ -10,6 +10,7 @@ import json
 from subprocess_r import run_r_script
 from de_results_io import DE_RESULT_DTYPES, read_de_results
 from discovery_replication import HALVES, replicate
+from discovery_replication_plot import agreement, plot_discovery_vs_replication
 from r_plotting import render_analysis_plots
 from enrichr_client import (EnrichrError, fetch_enrichment,
                             write_status, record_enrichment_failure, archive_enrichment_plots)
@@ -91,17 +92,29 @@ def _de_frames(data_dict, gene_names):
     return combined_disease_df, combined_normal_df, covariates
 
 
+def _half_study_label(data_dict, max_studies=3):
+    """The studies of one half, for the discovery vs replication figure's axes ("" if unknown)."""
+    studies = sorted({str(s) for key in ("disease_dataset_id", "normal_dataset_id")
+                      for s in (data_dict.get(key) if data_dict.get(key) is not None else [])})
+    if not studies:
+        return ""
+    # Study names stay whole; long IDs (CELLxGENE UUIDs) are cut to their first 8 characters
+    shown = [s if len(s) <= 26 else s[:8] + "…" for s in studies[:max_studies]]
+    return ", ".join(shown) + (f" +{len(studies) - max_studies}" if len(studies) > max_studies else "")
+
+
 def omic_analysis_discovery_replication(disease_name: str, half_data: dict, session_dir: str,
                                         gene_names: list = None, diagnostics_text: str = "", *,
                                         ref_label="Healthy", alt_label="Diseased", input_scale="linear_cp10k",
                                         r_timeout=3600, enrichment_timeout=60, de_fdr=0.05,
-                                        sig_top_n=1000) -> dict:
+                                        replication_p=0.05, sig_top_n=1000) -> dict:
     """Differential expression under the discovery and replication protocol.
 
     half_data maps "discovery" and "replication" to a data_dict (the two groups' matrices,
     their source datasets and the chrY flag). limma runs once per half, and only the genes
-    the replication half confirms (discovery_replication.replicate) reach the significant-gene
-    files, the enrichment and the volcano labels. Files, under session_dir:
+    the replication half confirms (discovery_replication.replicate: P.Value < replication_p
+    in both halves, same direction) reach the significant-gene files, the enrichment and the
+    volcano labels. Files, under session_dir:
 
     - discovery/: the discovery half's input matrices, casestudy_R/ and differential_expression/.
     - replication/differential_expression/: the replication half's five tables, FDR over all genes.
@@ -110,9 +123,14 @@ def omic_analysis_discovery_replication(disease_name: str, half_data: dict, sess
     - differential_expression/: discovery_replication_genes.csv (one row per discovery gene,
       both halves' statistics), discovery_replication_summary.json, and the four significant_*
       files holding replicated genes only: the replication half's fold change, effect size
-      and p-value, with FDR over the discovery genes.
+      and p-value, with FDR over the discovery genes for reference. Every list is ordered by
+      the replication half's p-value (significant_genes_by_fdr keeps its name for downstream
+      readers), except significant_genes_by_fc.
+    - discovery_replication/discovery_vs_replication_log2fc.{png,pdf}: each gene's fold change
+      in the two halves (discovery_replication_plot); its correlations are in the summary.
 
-    Returns the output folders, the stage statuses and "discovery_replication", the gene counts.
+    Returns the output folders, the stage statuses, "discovery_replication", the gene counts,
+    and "discovery_replication_figure", the PNG path (None if drawing failed).
     """
     base_dir = Path(session_dir).resolve()
     de_output_dir = base_dir / "differential_expression"
@@ -141,8 +159,19 @@ def omic_analysis_discovery_replication(disease_name: str, half_data: dict, sess
         del disease_df, normal_df
         gc.collect()
 
-    table, summary = replicate(native["discovery"], native["replication"], fdr=de_fdr)
+    table, summary = replicate(native["discovery"], native["replication"], alpha=replication_p)
     table.to_csv(de_output_dir / "discovery_replication_genes.csv", index=False)
+    # Discovery against replication fold changes, the figure of the protocol
+    points, agreement_stats = agreement(native["discovery"], native["replication"], table)
+    summary.update(agreement_stats)
+    discovery_replication_figure = None
+    try:
+        half_labels = {half: _half_study_label(half_data[half]) for half in HALVES}
+        discovery_replication_figure = plot_discovery_vs_replication(
+            points, agreement_stats, str(base_dir / "discovery_replication" / "discovery_vs_replication_log2fc"),
+            alpha=replication_p, labels=half_labels)[0]
+    except Exception as error:
+        print(f"[DE plots] Discovery vs replication figure failed: {type(error).__name__}: {error}")
     # The replicated genes in the seven-column contract: the replication half's statistics,
     # with FDR over the discovery genes
     replicated = table.loc[table["replicated"]].set_index("Gene")
@@ -155,7 +184,8 @@ def omic_analysis_discovery_replication(disease_name: str, half_data: dict, sess
     summary["replicated_fold_change_sign_differs"] = int(
         (np.sign(rows["log2_fold_change"].to_numpy()) != np.where(up, 1, -1)).sum())
     tables = {
-        "significant_genes_by_fdr": rows.sort_values("FDR").head(sig_top_n),
+        # Replicated genes are chosen by p-value, so this list (name kept) is ordered by p-value too
+        "significant_genes_by_fdr": rows.sort_values("p_value").head(sig_top_n),
         "significant_genes_by_fc": rows.sort_values("abs_log2_fc", ascending=False).head(sig_top_n),
         "significant_upregulated_genes": rows.loc[up].sort_values("p_value").head(sig_top_n),
         "significant_downregulated_genes": rows.loc[~up].sort_values("p_value").head(sig_top_n),
@@ -201,6 +231,7 @@ def omic_analysis_discovery_replication(disease_name: str, half_data: dict, sess
         "de_plot_files": de_plots["files"],
         "de_plots_error": de_plots.get("error"),
         "discovery_replication": summary,
+        "discovery_replication_figure": discovery_replication_figure,
     }
 
 

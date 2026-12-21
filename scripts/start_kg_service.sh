@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Start (or stop) the knowledge-graph service used by BioMarkerKGAgent:
-#   1. Neo4j with the PrimeKG graph (bolt://localhost:7687)
-#   2. the G-Retriever API on one GPU (http://localhost:8001)
-# Both listen on this node only, so run the agent on the same node.
-#
+# Start the local Neo4j database for direct PrimeKG retrieval. No GPU is needed.
+# Only set LEGACY_GRETRIEVER=1 for the old model-backed HTTP service.
 # Usage:  scripts/start_kg_service.sh [start|stop|status]      (default: start)
 #
 # Settings (environment variables; defaults in brackets):
@@ -132,6 +129,10 @@ start_gretriever() {
 }
 
 stop_all() {
+    if [[ "${LEGACY_GRETRIEVER:-0}" != 1 ]]; then
+        JAVA_HOME="$NEO4J_JAVA_HOME" PATH="$NEO4J_JAVA_HOME/bin:$PATH" "$NEO4J_HOME/bin/neo4j" stop
+        return
+    fi
     if pid=$(gretriever_pid); then
         echo "G-Retriever: stopping process $pid"
         kill "$pid"
@@ -146,6 +147,7 @@ stop_all() {
 
 show_status() {
     port_open 7687 && echo "Neo4j: running (bolt :7687)" || echo "Neo4j: not running"
+    [[ "${LEGACY_GRETRIEVER:-0}" == 1 ]] || return 0
     if gretriever_healthy; then
         echo "G-Retriever: healthy (:8001, pid $(gretriever_pid || echo unknown))"
     elif gretriever_pid >/dev/null; then
@@ -156,7 +158,8 @@ show_status() {
 }
 
 case "${1:-start}" in
-    start)  start_neo4j; start_gretriever
+    start)  start_neo4j
+            if [[ "${LEGACY_GRETRIEVER:-0}" == 1 ]]; then start_gretriever; fi
             echo "Knowledge-graph service is up on $(hostname); run the agent on this node." ;;
     stop)   stop_all ;;
     status) show_status ;;

@@ -421,15 +421,19 @@ message("PERMANOVA (", params$permutations, " permutations): R2 = ",
         round(otu.adonis$R2[1], 5), ", ", perm_p_label)
 
   # panel-a-volcano
-res$neglog10AdjP <- -log10(pmax(res$adj.P.Val, .Machine$double.xmin))
+# The y axis and colors use the raw p-value with the 0.05 cut of the discovery and replication
+# rule (discovery_replication.replicate). Label selection still ranks by adj.P.Val, which BH
+# keeps in the order of P.Value.
+p_thresh <- fdr_thresh
+res$neglog10P <- -log10(pmax(res$P.Value, .Machine$double.xmin))
 res$status <- "NS"
-# Significance is the BH-adjusted P alone (the horizontal line); the sign of logFC, the log2
+# Significance is the raw P alone (the horizontal line); the sign of logFC, the log2
 # ratio of group means, sets the direction. There is no fold-change cutoff: on the former
 # log2(CP10K + 1) scale |logFC| >= 1 left all three AD case-study cohorts with no colored gene.
-res$status[res$adj.P.Val < fdr_thresh & res$logFC > 0] <- "Up"
-res$status[res$adj.P.Val < fdr_thresh & res$logFC < 0] <- "Down"
+res$status[res$P.Value < p_thresh & res$logFC > 0] <- "Up"
+res$status[res$P.Value < p_thresh & res$logFC < 0] <- "Down"
 res$status <- factor(res$status, levels = c("Down", "NS", "Up"))
-res$is_sig <- with(res, adj.P.Val < fdr_thresh & logFC != 0)
+res$is_sig <- with(res, P.Value < p_thresh & logFC != 0)
 
 up_n   <- sum(res$status == "Up", na.rm = TRUE)
 down_n <- sum(res$status == "Down", na.rm = TRUE)
@@ -448,8 +452,8 @@ if (length(finite_fc) >= 20L * cap_n) {
 res$logFC_plotted <- pmin(pmax(res$logFC, x_lo), x_hi)
 res$at_edge <- res$logFC < x_lo | res$logFC > x_hi
 edge_note <- if (any(res$at_edge)) {
-  sprintf("Triangles: %d genes beyond the axis range, drawn at its edge\n(%d with FDR < %g; %d with mean 0 in one group)",
-          sum(res$at_edge), sum(res$at_edge & res$status != "NS"), fdr_thresh,
+  sprintf("Triangles: %d genes beyond the axis range, drawn at its edge\n(%d with P < %g; %d with mean 0 in one group)",
+          sum(res$at_edge), sum(res$at_edge & res$status != "NS"), p_thresh,
           sum(!is.finite(res$logFC)))
 } else NULL
 
@@ -467,15 +471,15 @@ if (!is.null(config$label_genes)) {
 lab_df <- select_volcano_labels(label_pool, max_labels = 20L, up_quota = 10L)
 lab_shape <- if (nrow(lab_df)) ifelse(lab_df$at_edge, 24, 21) else 21
 x_min <- x_lo; x_max <- x_hi
-y_max <- max(res$neglog10AdjP, na.rm = TRUE); x_span <- x_max - x_min
-fdr_line <- -log10(fdr_thresh)
+y_max <- max(res$neglog10P, na.rm = TRUE); x_span <- x_max - x_min
+p_line <- -log10(p_thresh)
 
 # logFC is log2 of the ratio of the two groups' mean linear expression (see run_de).
 fc_axis_lab <- paste0("log2(mean ", params$alt_label, " / mean ", params$ref_label, ")")
 
-volcano <- ggplot(res, aes(x = logFC_plotted, y = neglog10AdjP)) +
-  geom_hline(yintercept = fdr_line, color = "grey30", linetype = "dashed", linewidth = 0.4) +
-  annotate("text", x = x_max, y = fdr_line, label = paste0("FDR = ", fdr_thresh),
+volcano <- ggplot(res, aes(x = logFC_plotted, y = neglog10P)) +
+  geom_hline(yintercept = p_line, color = "grey30", linetype = "dashed", linewidth = 0.4) +
+  annotate("text", x = x_max, y = p_line, label = paste0("P = ", p_thresh),
            hjust = 1, vjust = -0.4, size = 2.8, color = "grey30") +
   geom_point(aes(color = status, shape = at_edge), alpha = 0.75, size = 1.6, stroke = 0) +
   scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 17), guide = "none") +
@@ -492,16 +496,16 @@ volcano <- ggplot(res, aes(x = logFC_plotted, y = neglog10AdjP)) +
                   size = 2.8, fontface = "italic", max.overlaps = Inf, seed = 42,
                   min.segment.length = 0, segment.color = "grey35", segment.size = 0.3,
                   box.padding = 0.35, point.padding = 0.25, force = 2,
-                  ylim = c(fdr_line, y_max * 0.86)) +
+                  ylim = c(p_line, y_max * 0.86)) +
   annotate("text", x = x_min + 0.02 * x_span, y = y_max * 0.98,
-           label = paste0("Up (FDR < ", fdr_thresh, "): ", up_n),
+           label = paste0("Up (P < ", p_thresh, "): ", up_n),
            hjust = 0, vjust = 1, color = "red3", fontface = "bold") +
   annotate("text", x = x_min + 0.02 * x_span, y = y_max * 0.92,
-           label = paste0("Down (FDR < ", fdr_thresh, "): ", down_n),
+           label = paste0("Down (P < ", p_thresh, "): ", down_n),
            hjust = 0, vjust = 1, color = "steelblue3", fontface = "bold") +
   scale_x_continuous(expand = expansion(mult = 0.18)) +
   labs(title = paste0("Volcano plot: ", params$alt_label, " vs ", params$ref_label),
-       x = fc_axis_lab, y = expression(-log[10]("BH-adjusted P")), caption = edge_note) +
+       x = fc_axis_lab, y = expression(-log[10](P)), caption = edge_note) +
   theme_bw() +
   theme(plot.title = element_text(face = "bold"), legend.position = "top",
         aspect.ratio = 1, plot.title.position = "plot", plot.caption.position = "plot",
