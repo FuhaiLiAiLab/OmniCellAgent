@@ -11,43 +11,59 @@ The workflow reads this release (settings.OCA_RELEASE_ROOT) by default, and Omni
 """
 
 import csv
-from functools import lru_cache
 from pathlib import Path
 
 import anndata as ad
 import numpy as np
 import pandas as pd
 
-import settings
-
 METADATA_FILE = "OCA_METACELL_METADATA.csv.gz"
-
-
-@lru_cache(maxsize=1)
-def _omnicelltosg_cell_type_names():
-    """CMT_id -> CMT_name of the OmniCellTOSG release, or {} when it cannot be read."""
-    try:
-        table = pd.read_parquet(
-            Path(settings.OMNICELL_DATA_ROOT) / "cell_metadata_with_mappings.parquet",
-            columns=["CMT_id", "CMT_name"]).dropna().drop_duplicates()
-    except OSError:
-        return {}
-    return dict(zip(table["CMT_id"].astype(str), table["CMT_name"].astype(str)))
+# Cell types whose OmniCellTOSG v3 name is not the first component of their name in the OCA release
+# of 2026-11-11 (29 of its CMT IDs; for every other ID the two agree or v3 lacks the ID)
+CELL_TYPE_NAMES = {
+    "CMT0171": "glandular secretory epithelial cell",
+    "CMT0192": "pancreatic A cell",
+    "CMT0334": "sebocyte",
+    "CMT0655": "spinous cell of epidermis",
+    "CMT0864": "M1 macrophage",
+    "CMT0891": "M2 macrophage",
+    "CMT0941": "mucosal-associated invariant T cell",
+    "CMT1150": "pulmonary alveolar type 1 cell",
+    "CMT1151": "pulmonary alveolar type 2 cell",
+    "CMT1232": "multiciliated columnar cell of tracheobronchial tree",
+    "CMT1288": "tuft cell",
+    "CMT1450": "respiratory tract epithelial cell",
+    "CMT1452": "respiratory tract goblet cell",
+    "CMT1877": "multiciliated epithelial cell",
+    "CMT2205": "pulmonary neuroendocrine cell",
+    "CMT2209": "lung multiciliated epithelial cell",
+    "CMT2666": "lamp5 GABAergic interneuron",
+    "CMT2670": "sncg GABAergic interneuron",
+    "CMT2671": "VIP GABAergic interneuron",
+    "CMT2672": "sst GABAergic interneuron",
+    "CMT2673": "pvalb GABAergic interneuron",
+    "CMT2691": "pvalb chandelier GABAergic interneuron",
+    "CMT2713": "committed oligodendrocyte precursor",
+    "CMT2718": "caudal ganglionic eminence derived interneuron",
+    "CMT2798": "alveolar adventitial fibroblast",
+    "CMT2825": "respiratory tract hillock cell",
+    "CMT2828": "BEST4+ enterocyte",
+    "CMT2836": "respiratory tract multiciliated cell",
+    "CMT2918": "respiratory tract suprabasal cell",
+}
 
 
 def harmonized_cell_type_names(cmt_id, cmt_name):
-    """One cell-type name per CMT ID, in OmniCellTOSG's vocabulary.
+    """One cell-type name per CMT ID, in OmniCellTOSG v3's vocabulary, which the tool's cell-type
+    queries and case-study cohorts use.
 
     The release names many CMT IDs by a composite of source labels ("macrophage;
-    macrophage:monocyte-derived;macrophage:1"), and some IDs by more than one name;
-    OmniCellTOSG v3 gives each ID one name ("macrophage"), which the tool's cell-type
-    queries, case-study cohorts and lineage table use. An ID that OmniCellTOSG lacks keeps
-    the first component of its release name, without the ":" qualifier. A metacell
-    without a CMT ID keeps its (empty) name.
+    macrophage:monocyte-derived;macrophage:1"). The name is the first component without the ":"
+    qualifier ("macrophage"), or the entry in CELL_TYPE_NAMES. A metacell without a CMT ID
+    keeps its (empty) name.
     """
-    names = _omnicelltosg_cell_type_names()
     first_component = cmt_name.str.split(";").str[0].str.split(":").str[0].str.strip()
-    return cmt_id.map(names).fillna(first_component)
+    return cmt_id.map(CELL_TYPE_NAMES).fillna(first_component)
 
 
 def read_metadata(release):

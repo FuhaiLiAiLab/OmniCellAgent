@@ -7,16 +7,19 @@ For each disease, into <output_root>/<AD|PDAC|LUAD>/:
 2. sex_stratified/: the sex models of the three cohorts and the four-sector figure
    (run_sex_stratified.py), unless --no-sex.
 
-Run with R set up (scripts/r_env.sh), from any directory:
-  scripts/r_env.sh <omnicellagent python> tools/omic_tool_refactor/run_case_studies.py <output_root> \
+Run with Python and R set up, from any directory:
+  python tools/omic_tool_refactor/run_case_studies.py <output_root> [--oca-data DIR] \
       [--disease AD PDAC LUAD] [--no-sex]
+--oca-data is the OCA metacell release (default: settings.py). It is checked before anything runs.
 """
 import argparse
 import json
 import os
+import shutil
 import sys
 
 import run_sex_stratified as sex
+import settings
 from omic_fetch_analysis_workflow import omic_fetch_analysis_workflow
 
 ORGANS = {"AD": "brain", "PDAC": "pancreas", "LUAD": "lung"}
@@ -34,6 +37,18 @@ OPTIONS = {
     ("LUAD", "fibroblast of lung"): {"borrow_controls": True},
     ("LUAD", "macrophage"): {"borrow_controls": True},
 }
+
+
+def missing_requirements():
+    """What a run needs and cannot find, one message each."""
+    problems = []
+    for entry in ("OCA_METACELL_METADATA.csv.gz", "groups"):
+        if not os.path.exists(os.path.join(settings.OCA_RELEASE_ROOT, entry)):
+            problems.append(f"--oca-data: {settings.OCA_RELEASE_ROOT} is not the OCA metacell release "
+                            f"(no {entry} in it)")
+    if shutil.which("Rscript") is None:
+        problems.append("Rscript is not on PATH: set up R first")
+    return problems
 
 
 def run_cohort(disease_dir, stage, cell_type):
@@ -79,11 +94,20 @@ def main(output_root, diseases, with_sex=True):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the case-study cohorts without the agent.")
-    parser.add_argument("output_root")
+    parser.add_argument("output_root", help="folder for the results; one subfolder per disease")
     parser.add_argument("--disease", nargs="+", choices=list(ORGANS), default=list(ORGANS),
                         help="diseases to run (default: all three)")
     parser.add_argument("--no-sex", action="store_true", help="skip the sex-stratified stage")
+    parser.add_argument("--oca-data", metavar="DIR", default=settings.OCA_RELEASE_ROOT,
+                        help="OCA metacell release: the folder that holds OCA_METACELL_METADATA.csv.gz "
+                             "and groups/ (default: %(default)s)")
     args = parser.parse_args()
+    # The workflow reads the path from settings when it loads a cohort
+    settings.OCA_RELEASE_ROOT = os.path.abspath(os.path.expanduser(args.oca_data))
+    settings.DATA_SOURCE = "oca"
+    problems = missing_requirements()
+    if problems:
+        parser.error("cannot start:\n  " + "\n  ".join(problems))
     failures = main(args.output_root, args.disease, with_sex=not args.no_sex)
     if failures:
         sys.exit("Failed: " + ", ".join(failures))

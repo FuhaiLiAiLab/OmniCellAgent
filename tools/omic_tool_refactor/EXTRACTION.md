@@ -12,6 +12,7 @@ The options these cohorts need are back, so the notes below that call them remov
 - **`discovery_replication.assign_across_studies`**, and in `donor_sampling.py` and the workflow `control_cell_type`, `disease_cell_label`, `keep_unknown_donor` and `borrow_controls`. The code is the agent's, in the port behind `docs/revision/case-study-revision` (`patches/02_borrowed_controls_port.diff`). The defaults leave the AD cohorts unchanged.
 - **`run_sex_stratified.py`:** the agent's file (`8473a78`), with the sidecar path from `settings.py`.
 - **`run_case_studies.py`:** new; runs the nine cohorts and the sex stages.
+- **No OmniCellTOSG needed for the OCA release:** the agent reads cell-type names from the OmniCellTOSG v3 metadata and two constants from `CellTOSG_Loader`. Here they are in the code (`oca_metacell_loader.CELL_TYPE_NAMES`, `FIELD_ALIAS` and `LABEL_ZERO_LABELS` in the workflow). The names equal the agent's for every metacell of the 2026-11-11 release.
 - **Not ported:** the agent's two optional gene filters (`OCA_HANDOVER_REQUIRE_DISEASE_COUNTS`, `OCA_SEX_MIN_DETECTION`), which are off by default. `cohort_diagnostics.py` still has no `keep_unknown_donor` option, so for PDAC its advisory donor check can count kept metacells without a donor ID as a failure.
 
 Verification: for all nine cohorts the sampler selects the same metacells, in the same order and halves, as `docs/revision/case-study-revision`.

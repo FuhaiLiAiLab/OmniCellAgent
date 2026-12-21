@@ -1,6 +1,61 @@
-# Mini omic pipeline: the case studies without the agent
+# Run the three case studies (AD, PDAC, LUAD)
 
-This folder runs OmniCellAgent's single-cell omic analysis for the case studies without the LLM agent: AD, PDAC and LUAD, three cell types each, compared with normal metacells of the OCA MC2 metacell release (OmniCellTOSG v3 on request, AD only). To run them all, see *All nine cohorts*. The step-by-step sections further down describe one cohort, AD microglia.
+**1. Get the code**
+
+```bash
+git clone -b omic-dr-pvalue-figure https://github.com/FuhaiLiAiLab/OmniCellAgent.git
+cd OmniCellAgent
+```
+
+**2. Set the data path:** the OCA metacell release, the folder that holds `OCA_METACELL_METADATA.csv.gz` and `groups/`
+
+```bash
+OCA_DATA=/path/to/oca_metacell_release
+```
+
+**3. Run a case study** (same terminal; any order)
+
+Alzheimer's disease:
+
+```bash
+python tools/omic_tool_refactor/run_case_studies.py results --disease AD --oca-data "$OCA_DATA"
+```
+
+Pancreatic ductal adenocarcinoma:
+
+```bash
+python tools/omic_tool_refactor/run_case_studies.py results --disease PDAC --oca-data "$OCA_DATA"
+```
+
+Lung adenocarcinoma:
+
+```bash
+python tools/omic_tool_refactor/run_case_studies.py results --disease LUAD --oca-data "$OCA_DATA"
+```
+
+Setting up Python, R and their packages is up to you; the packages are listed under [Data and software it reads](#data-and-software-it-reads).
+
+Results are in `results/AD`, `results/PDAC` and `results/LUAD`: differential expression, enrichment and figures for three cell types each, then the sex-stratified analysis. A wrong path stops the run at once with a message.
+
+---
+
+# Details
+
+You do not need the rest of this file to run the case studies.
+
+## On the lab's cluster
+
+The data path is already the default (`settings.py`), so it can be left out. From the repository root, for one disease (change `AD` for the others):
+
+```bash
+srun -p general-cpu -A compute2-fuhai.li -c 32 --mem 128G -t 2:00:00 scripts/r_env.sh /storage3/fs1/fuhai.li/Active/di.huang/cache/miniconda/omnicellagent/bin/python tools/omic_tool_refactor/run_case_studies.py results --disease AD
+```
+
+`scripts/r_env.sh` loads R with the package library in `R_LIBS`; set `R_LIBS` to a library you can read. With 32 CPUs, PDAC and LUAD took 21 and 23 minutes on 2026-12-21.
+
+## What it does
+
+The folder runs OmniCellAgent's single-cell omic analysis for the case studies without the LLM agent: AD, PDAC and LUAD, three cell types each, compared with normal metacells of the OCA MC2 metacell release (OmniCellTOSG v3 on request, AD only). The step-by-step sections further down describe one cohort, AD microglia.
 
 The run has five stages:
 1. selects disease and normal metacells as a discovery half and a replication half;
@@ -46,12 +101,11 @@ There are three entry points:
 
 ## All nine cohorts
 
-```bash
-OCA=<this checkout>
-PY=/storage3/fs1/fuhai.li/Active/di.huang/cache/miniconda/omnicellagent/bin/python
+The commands are at the top of this file. General form: `run_case_studies.py <output_root> [--disease AD PDAC LUAD] [--no-sex] [--oca-data DIR]`.
 
-$OCA/scripts/r_env.sh $PY $OCA/tools/omic_tool_refactor/run_case_studies.py <output_root> [--disease AD PDAC LUAD] [--no-sex]
-```
+- **`--disease`:** one or more; without it, all three run one after another.
+- **`--no-sex`:** skips the sex-stratified stage, the slowest part.
+- **`--oca-data`:** defaults to `settings.py`. The run stops before any analysis if the path is wrong or `Rscript` is not found.
 
 - **Output:** `<output_root>/<AD|PDAC|LUAD>/`, each with `omic_<cell type>/` folders as described under *Output folder*, `omic_result_<cell type>.json`, and `sex_stratified/`.
 - **Running in parallel:** the diseases do not depend on each other. On the cluster, submit one job per disease with `--disease`, all with the same `<output_root>`.
@@ -61,10 +115,10 @@ $OCA/scripts/r_env.sh $PY $OCA/tools/omic_tool_refactor/run_case_studies.py <out
 - **Sex stage** (`run_sex_stratified.py`): the model of *Sex-stratified figure*, for each disease. The release records no sex for the 18 PDAC donors of GSE202051; `tools/omic_tools/GSE202051_sex_sidecar.csv` supplies it.
 - **Not included:** the KEGG bubble and cell-count figures by sex in `docs/revision/case-study-revision`, and that folder's file names and layout.
 
-## Start
+## Start: AD microglia only
 
 ```bash
-OCA=/storage3/fs1/fuhai.li/Active/di.huang/Research/LLM/OmniCellAgent
+OCA=$(git rev-parse --show-toplevel)   # run this inside the checkout you want to use
 PY=/storage3/fs1/fuhai.li/Active/di.huang/cache/miniconda/omnicellagent/bin/python
 
 $OCA/scripts/r_env.sh $PY $OCA/tools/omic_tool_refactor/run_ad_microglia.py <output_root>
@@ -98,7 +152,7 @@ OMIC_DATA_SOURCE=celltosg $OCA/scripts/r_env.sh $PY $OCA/tools/omic_tool_refacto
 
 - **What is shared:** the query (disease, cell type, organ), the discovery/replication sampling, the label encoding and every later stage. The release keeps the OmniCellTOSG metadata column names, so `donor_sampling.py` reads it unchanged.
 - **What differs:** `oca_metacell_loader.py` reads the counts from the release's `metacell_counts.h5ad` files. `CellTOSG_Loader` is not used for this source.
-- **Cell-type names:** the release names some cell types by a composite of source labels. Each is renamed to the OmniCellTOSG v3 name of its `CMT_id`, and the original is kept in `CMT_name_release`.
+- **Cell-type names:** the release names some cell types by a composite of source labels. Each is renamed to the OmniCellTOSG v3 name of its `CMT_id`, and the original is kept in `CMT_name_release`. The name is the first source label, except for the 29 IDs listed in `oca_metacell_loader.CELL_TYPE_NAMES`; with a newer release, check that list.
 - **Genes:** matched by gene symbol. A gene is kept when it is an approved protein-coding symbol in every selected file. A gene that one study lacks is dropped, not stored as 0.
 - **Extra files:** `selected_metacells.tsv` (with the `analysis_half` of each metacell) and `gene_axis.json` (genes per study and genes kept). The OmniCellTOSG source writes `labels.csv`, `expression_gene.csv` and `bmg_to_gene_choice.csv` instead.
 - **Not handled:** the release's `possible_duplicate_of` column is not used. GSE147528 is stored twice, and both copies can enter a cohort.
@@ -123,19 +177,27 @@ The workflow also takes the options the PDAC and LUAD cohorts need (`run_case_st
 
 ### Data and software it reads
 
-Paths are set in `settings.py`:
+The case studies need one dataset, the OCA metacell release (`--oca-data`, or `OCA_RELEASE_ROOT` in `settings.py`). They read `OCA_METACELL_METADATA.csv.gz` (one row per metacell) and `groups/<study>/<group>/metacell_counts.h5ad` (counts) from it.
+
+Only for the optional `OMIC_DATA_SOURCE=celltosg`, set in `settings.py`:
+
+| Setting | Default path | What is read |
+|---|---|---|
+| `OMNICELL_ROOT` | `/storage3/fs1/fuhai.li/Active/di.huang/Research/LLM/OmniCellTOSG` | the `CellTOSG_Loader` package (checkout at `5abaf2e` for the verified run) |
+| `OMNICELL_DATA_ROOT` | `/storage3/fs1/fuhai.li/Active/Shared/dataset/OmniCellTOSG_dataset_v3` | `cell_metadata_with_mappings.parquet` (one row per metacell), `bmg_gene_index.csv` (gene → matrix column), `expression_matrix/` (counts). Read only: a temporary folder links these files. |
+
+Files in this repository:
 
 | Setting | Path | What is read |
 |---|---|---|
-| `OMNICELL_DATA_ROOT` | `/storage3/fs1/fuhai.li/Active/Shared/dataset/OmniCellTOSG_dataset_v3` | `cell_metadata_with_mappings.parquet` (one row per metacell), `bmg_gene_index.csv` (gene → matrix column), `expression_matrix/` (counts). Read only: a temporary folder links these files. |
-| `OMNICELL_ROOT` | `/storage3/fs1/fuhai.li/Active/di.huang/Research/LLM/OmniCellTOSG` | the `CellTOSG_Loader` package (checkout at `5abaf2e` for the verified run) |
 | `HGNC_REFERENCE` | `tools/omic_tools/reference/hgnc_protein_coding.tsv` | HGNC approved protein-coding symbols, which define the gene axis |
+| `PDAC_SEX_SIDECAR` | `tools/omic_tools/GSE202051_sex_sidecar.csv` | sex of the 18 PDAC donors of GSE202051 |
 | `KEGG_SCRIPT` | `kegg_simple.R` in this folder | the enrichment plot script |
 
 `run_casestudy.R` also reads `ad_label_genes.tsv` from its own folder: the genes the volcano plot may label. It lists 375 Alzheimer's disease genes that at least two of GWAS Catalog 2023, KEGG hsa05010, DisGeNET and Jensen DISEASES name (Enrichr libraries, retrieved 2026-11-02).
 
 It also needs:
-- **Python:** the `omnicellagent` conda environment (pandas, numpy, pyarrow, requests).
+- **Python:** pandas, numpy, requests, matplotlib and anndata (also pyarrow and scanpy for `OMIC_DATA_SOURCE=celltosg`). The versions used are in `tools/omic_tools/requirements.txt`.
 - **R:**
   - `run_casestudy.R` uses limma, statmod, data.table, ggplot2, ggrepel, patchwork, RColorBrewer, corrgram, vegan, multcompView, ggpubr, ragg, withr, ggplotify and jsonlite. AnnotationDbi and org.Hs.eg.db are optional; they fill the gene full names.
   - `kegg_simple.R` uses dplyr, stringr, forcats, plotly and htmlwidgets.

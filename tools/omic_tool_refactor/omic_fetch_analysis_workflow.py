@@ -42,10 +42,15 @@ import pandas as pd
 
 import settings
 
-# Add the OmniCellTOSG directory to path to import the new loader
-omnicell_root = settings.OMNICELL_ROOT
-sys.path.insert(0, omnicell_root)
-from CellTOSG_Loader import CellTOSGDataLoader, CellTOSGSubsetBuilder
+# Query names -> metadata columns, as CellTOSG_Loader's CellTOSGSubsetBuilder.FIELD_ALIAS
+FIELD_ALIAS = {
+    "cell_type": "CMT_name",
+    "disease": "disease_BMG_name",
+    "development_stage": "development_stage_category",
+    "sex": "sex_normalized",
+}
+# Labels of class 0, the reference group, as CellTOSGDataLoader.LABEL_ZERO_LABELS_BY_LABEL_COLUMN
+LABEL_ZERO_LABELS = {"disease": {"normal", "unclassified", "unknown"}}
 
 
 def read_cohort_metadata():
@@ -58,9 +63,8 @@ def read_cohort_metadata():
 
 class _OcaDataset:
     """The attributes omic_fetch_with_new_loader reads from a CellTOSGDataLoader, for a
-    cohort read from the OCA metacell release."""
-    LABEL_ZERO_LABELS_BY_LABEL_COLUMN = CellTOSGDataLoader.LABEL_ZERO_LABELS_BY_LABEL_COLUMN
-    query = CellTOSGSubsetBuilder  # FIELD_ALIAS only; the release has no soft matching
+    cohort read from the OCA metacell release. It has no `query`: the release has no soft
+    matching."""
 
     def __init__(self, data, metadata):
         self.data, self.metadata = data, metadata
@@ -240,7 +244,7 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
             all_metadata, output_dir, disease=disease_name, cell_type=cell_type,
         )
         sampled_metadata, sampling_summary = sample_discovery_replication(
-            all_metadata, conditions, CellTOSGSubsetBuilder.FIELD_ALIAS,
+            all_metadata, conditions, FIELD_ALIAS,
             sample_size=sample_size, random_state=42, keep_unknown_donor=keep_unknown_donor,
             control_cell_type=control_cell_type, disease_cell_label=disease_cell_label,
             borrow_controls=borrow_controls)
@@ -272,6 +276,9 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
                   f"genes per dataset: {gene_axis['genes_per_dataset']}")
             dataset = _OcaDataset(counts, sampled_metadata)
         else:
+            # Only this source needs the OmniCellTOSG code
+            sys.path.insert(0, settings.OMNICELL_ROOT)
+            from CellTOSG_Loader import CellTOSGDataLoader
             with writable_celltosg_root(data_root, metadata=sampled_metadata) as loader_root:
                 dataset = CellTOSGDataLoader(
                     root=loader_root,
@@ -302,10 +309,6 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
         if X is None or X.shape[0] == 0:
             print(f"\n[Omic Fetch] No samples matched the conditions")
             return None, None, None, {}, False, label, None, None
-
-        # Capture loader constants before we delete `dataset` — needed to encode the label.
-        field_alias = dict(dataset.query.FIELD_ALIAS)
-        priority_by_task = dict(type(dataset).LABEL_ZERO_LABELS_BY_LABEL_COLUMN)
 
         # Extract similar terms from soft matching
         similar_terms = {}
@@ -354,7 +357,7 @@ def omic_fetch_with_new_loader(fetch_dict: dict, output_dir: str, label: str = "
         # so DE gets a usable Y.
         if metadata is not None and not isinstance(Y, np.ndarray):
             encoded = _build_labels_from_metadata(
-                metadata, label, field_alias, priority_by_task.get(label, set())
+                metadata, label, FIELD_ALIAS, LABEL_ZERO_LABELS.get(label, set())
             )
             if encoded is None:
                 Y = None
